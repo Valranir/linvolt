@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1c2430" />
+      <stop offset="100%" stop-color="#11161f" />
+    </linearGradient>
+    <linearGradient id="accent-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#58c4ff" />
+      <stop offset="100%" stop-color="#2ea88d" />
+    </linearGradient>
+  </defs>
+
+  <!-- App squircle tile -->
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="url(#bg-grad)" stroke="#2e3b4e" stroke-width="2" />
+
+  <!-- Top & bottom CPU package pins -->
+  <g fill="#4c627d">
+    <rect x="40" y="20" width="6" height="10" rx="2" />
+    <rect x="54" y="20" width="6" height="10" rx="2" />
+    <rect x="68" y="20" width="6" height="10" rx="2" />
+    <rect x="82" y="20" width="6" height="10" rx="2" />
+
+    <rect x="40" y="98" width="6" height="10" rx="2" />
+    <rect x="54" y="98" width="6" height="10" rx="2" />
+    <rect x="68" y="98" width="6" height="10" rx="2" />
+    <rect x="82" y="98" width="6" height="10" rx="2" />
+
+    <!-- Left & right CPU package pins -->
+    <rect x="20" y="40" width="10" height="6" rx="2" />
+    <rect x="20" y="54" width="10" height="6" rx="2" />
+    <rect x="20" y="68" width="10" height="6" rx="2" />
+    <rect x="20" y="82" width="10" height="6" rx="2" />
+
+    <rect x="98" y="40" width="10" height="6" rx="2" />
+    <rect x="98" y="54" width="10" height="6" rx="2" />
+    <rect x="98" y="68" width="10" height="6" rx="2" />
+    <rect x="98" y="82" width="10" height="6" rx="2" />
+  </g>
+
+  <!-- CPU package substrate & die frame -->
+  <rect x="30" y="30" width="68" height="68" rx="12" fill="#18202c" stroke="#3c506b" stroke-width="2.5" />
+  <rect x="38" y="38" width="52" height="52" rx="8" fill="#101722" stroke="#28384d" stroke-width="1.5" />
+
+  <!-- Geometric voltage bolt -->
+  <polygon points="69,43 50,67 63,67 59,85 78,61 65,61" fill="url(#accent-grad)" />
+</svg>

@@ -15,6 +15,7 @@ use crate::client::{GuiClient, GuiSnapshot};
 use crate::views::benchmark::BenchmarkView;
 use crate::views::dashboard::DashboardView;
 use crate::views::fivr::FivrView;
+use crate::views::profiles::ProfilesView;
 use crate::views::throttling::ThrottlingView;
 use crate::views::tpl::TplView;
 use crate::STYLE_CSS;
@@ -108,6 +109,7 @@ struct WindowController {
     tpl_view: TplView,
     throttling_view: ThrottlingView,
     benchmark_view: BenchmarkView,
+    profiles_view: ProfilesView,
 }
 
 impl WindowController {
@@ -149,6 +151,7 @@ impl WindowController {
         self.tpl_view.update(snap);
         self.throttling_view.update(snap);
         self.benchmark_view.record_telemetry(&snap.telemetry);
+        self.profiles_view.update(snap);
         self.sync_profile_dropdown(snap);
         self.sync_status_pill(snap);
 
@@ -417,20 +420,29 @@ pub fn build_main_window(
     let tpl_view = TplView::new(Rc::clone(&draft_profile));
     let throttling_view = ThrottlingView::new(Rc::clone(&draft_profile));
     let benchmark_view = BenchmarkView::new();
+    let profiles_view = {
+        let slot = Rc::clone(&controller_slot);
+        ProfilesView::new(
+            Arc::clone(&client),
+            move |message, should_refresh, reset_draft| {
+                if let Some(ctrl) = slot.borrow().as_ref() {
+                    if !message.is_empty() {
+                        ctrl.show_toast(message);
+                    }
+                    if should_refresh {
+                        ctrl.refresh(false, reset_draft, true);
+                    }
+                }
+            },
+        )
+    };
 
     stack.add_named(dashboard_view.widget(), Some("dashboard"));
     stack.add_named(fivr_view.widget(), Some("voltage"));
     stack.add_named(tpl_view.widget(), Some("power"));
     stack.add_named(throttling_view.widget(), Some("thermal"));
     stack.add_named(benchmark_view.widget(), Some("benchmark"));
-    stack.add_named(
-        &build_placeholder_page(
-            "security-high-symbolic",
-            "Profiles & Safety",
-            "Profile defaults, AC/Battery auto-switching, and safety intervals will be configured here.",
-        ),
-        Some("profiles"),
-    );
+    stack.add_named(profiles_view.widget(), Some("profiles"));
 
     let content_body = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
@@ -505,6 +517,7 @@ pub fn build_main_window(
         tpl_view,
         throttling_view,
         benchmark_view,
+        profiles_view,
     };
     *controller_slot.borrow_mut() = Some(controller.clone());
 
@@ -691,26 +704,6 @@ pub fn build_main_window(
     }
 
     window
-}
-
-fn build_placeholder_page(icon_name: &str, title: &str, description: &str) -> adw::Clamp {
-    let status_page = adw::StatusPage::builder()
-        .icon_name(icon_name)
-        .title(title)
-        .description(description)
-        .vexpand(true)
-        .hexpand(true)
-        .build();
-
-    adw::Clamp::builder()
-        .maximum_size(920)
-        .tightening_threshold(600)
-        .margin_top(24)
-        .margin_bottom(24)
-        .margin_start(18)
-        .margin_end(18)
-        .child(&status_page)
-        .build()
 }
 
 fn install_css_provider() {

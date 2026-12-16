@@ -728,6 +728,7 @@ dependencies = [
 name = "linvolt-gui"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "gtk4",
  "libadwaita",
  "linvolt-core",

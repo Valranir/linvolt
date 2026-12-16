@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Linvolt
+Comment=Intel CPU voltage, power limit, thermal, and telemetry controller
+Exec=linvolt-gui
+Icon=org.linvolt.Linvolt
+Categories=System;Settings;HardwareSettings;
+Terminal=false
+StartupNotify=true
