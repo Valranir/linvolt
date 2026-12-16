@@ -12,6 +12,12 @@ devenv.local.yaml
 # Agent local hooks/scripts
 .agents/
 
+# Secrets / local env
+.env
+.env.*
+*.pem
+*.key
+
 # Rust / Cargo
 /target
 
