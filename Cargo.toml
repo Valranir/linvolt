@@ -3,6 +3,7 @@ members = [
     "crates/linvolt-core",
     "crates/linvolt-cli",
     "crates/linvoltd",
+    "crates/linvolt-gui",
 ]
 resolver = "2"
 
