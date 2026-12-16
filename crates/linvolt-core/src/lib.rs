@@ -1,5 +1,8 @@
 //! Hardware-safe Intel CPU voltage, power limit, thermal, and telemetry core library.
 
+pub mod backend;
+pub mod error;
+
 /// Returns the crate version string.
 pub fn crate_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
