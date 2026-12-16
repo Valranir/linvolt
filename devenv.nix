@@ -9,6 +9,8 @@
     pkgs.pkg-config
     pkgs.gtk4
     pkgs.libadwaita
+    pkgs.adwaita-icon-theme
+    pkgs.hicolor-icon-theme
     pkgs.cairo
     pkgs.glib
     pkgs.dbus

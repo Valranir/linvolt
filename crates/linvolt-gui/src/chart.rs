@@ -151,6 +151,73 @@ fn trace_smooth_line(cr: &gtk4::cairo::Context, pts: &[(f64, f64)]) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SeriesStyle {
+    rgb: (f64, f64, f64),
+    top_alpha: f64,
+    bottom_alpha: f64,
+}
+
+fn draw_series(
+    cr: &gtk4::cairo::Context,
+    pts: &[(f64, f64)],
+    top: f64,
+    plot_h: f64,
+    style: SeriesStyle,
+) {
+    let (r, g, b) = style.rgb;
+    let base_y = top + plot_h;
+
+    if pts.len() >= 2 {
+        trace_smooth_line(cr, pts);
+        let last = pts[pts.len() - 1];
+        let first = pts[0];
+        cr.line_to(last.0, base_y);
+        cr.line_to(first.0, base_y);
+        cr.close_path();
+
+        let grad = gtk4::cairo::LinearGradient::new(0.0, top, 0.0, base_y);
+        grad.add_color_stop_rgba(0.0, r, g, b, style.top_alpha);
+        grad.add_color_stop_rgba(1.0, r, g, b, style.bottom_alpha);
+        let _ = cr.set_source(&grad);
+        let _ = cr.fill();
+
+        trace_smooth_line(cr, pts);
+        cr.set_source_rgb(r, g, b);
+        cr.set_line_width(2.2);
+        cr.set_line_join(gtk4::cairo::LineJoin::Round);
+        cr.set_line_cap(gtk4::cairo::LineCap::Round);
+        let _ = cr.stroke();
+    }
+
+    if let Some(&(x, y)) = pts.last() {
+        cr.set_source_rgba(r, g, b, 0.28);
+        cr.arc(x, y, 5.5, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+
+        cr.set_source_rgb(r, g, b);
+        cr.arc(x, y, 3.2, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+    }
+}
+
+fn draw_legend_item(
+    cr: &gtk4::cairo::Context,
+    x: f64,
+    baseline_y: f64,
+    rgb: (f64, f64, f64),
+    label: &str,
+) {
+    let (r, g, b) = rgb;
+    cr.set_source_rgb(r, g, b);
+    cr.arc(x + 4.0, baseline_y - 3.5, 3.5, 0.0, std::f64::consts::TAU);
+    let _ = cr.fill();
+
+    cr.set_source_rgba(0.50, 0.54, 0.60, 0.92);
+    cr.move_to(x + 12.0, baseline_y);
+    let _ = cr.show_text(label);
+}
+
 /// Draws the rolling power (`#38BDF8`) and temperature (`#F97316`) chart using Cairo.
 pub fn draw_telemetry_chart(
     cr: &gtk4::cairo::Context,
@@ -164,27 +231,27 @@ pub fn draw_telemetry_chart(
 
     let w = f64::from(width);
     let h = f64::from(height);
+    cr.set_antialias(gtk4::cairo::Antialias::Best);
 
-    // Card background (#1B2336)
-    cr.set_source_rgb(27.0 / 255.0, 35.0 / 255.0, 54.0 / 255.0);
-    let _ = cr.paint();
-
-    let left = 52.0_f64.min(w * 0.2);
-    let right = 52.0_f64.min(w * 0.2);
-    let top = 16.0_f64.min(h * 0.15);
+    let left = 54.0_f64.min(w * 0.2);
+    let right = 54.0_f64.min(w * 0.2);
+    let top = 24.0_f64.min(h * 0.18);
     let bottom = 22.0_f64.min(h * 0.2);
     let plot_w = (w - left - right).max(1.0);
     let plot_h = (h - top - bottom).max(1.0);
 
-    // Subtle horizontal grid lines
-    cr.set_source_rgba(248.0 / 255.0, 250.0 / 255.0, 252.0 / 255.0, 0.08);
+    // Fine dashed horizontal grid lines (theme-neutral alpha)
+    let _ = cr.save();
+    cr.set_source_rgba(0.50, 0.54, 0.60, 0.24);
     cr.set_line_width(1.0);
+    cr.set_dash(&[4.0, 4.0], 0.0);
     for step in 0..=4 {
         let y = top + plot_h * (f64::from(step) / 4.0);
         cr.move_to(left, y);
         cr.line_to(left + plot_w, y);
         let _ = cr.stroke();
     }
+    let _ = cr.restore();
 
     let (p_min, p_max) = buffer.power_bounds();
     let (t_min, t_max) = buffer.temp_bounds();
@@ -196,24 +263,56 @@ pub fn draw_telemetry_chart(
     );
     cr.set_font_size(10.5);
 
-    // Power axis labels (left, #38BDF8)
-    cr.set_source_rgba(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, 0.9);
+    // Inline top-right legend (Power (W) / Temp (°C))
+    let legend_y = (top - 8.0).max(11.0);
+    let power_label = "Power (W)";
+    let temp_label = "Temp (°C)";
+    let p_text_w = cr
+        .text_extents(power_label)
+        .map(|e| e.x_advance())
+        .unwrap_or(58.0);
+    let t_text_w = cr
+        .text_extents(temp_label)
+        .map(|e| e.x_advance())
+        .unwrap_or(58.0);
+    let temp_item_w = 12.0 + t_text_w;
+    let power_item_w = 12.0 + p_text_w;
+    let temp_x = (left + plot_w - temp_item_w).max(left);
+    let power_x = (temp_x - 16.0 - power_item_w).max(left);
+    if power_x + power_item_w + 8.0 <= temp_x {
+        draw_legend_item(
+            cr,
+            power_x,
+            legend_y,
+            (56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0),
+            power_label,
+        );
+    }
+    draw_legend_item(
+        cr,
+        temp_x,
+        legend_y,
+        (249.0 / 255.0, 115.0 / 255.0, 22.0 / 255.0),
+        temp_label,
+    );
+
+    // Dual axis labels using theme-neutral translucent color
+    cr.set_source_rgba(0.50, 0.54, 0.60, 0.90);
     cr.move_to(6.0, top + 9.0);
     let _ = cr.show_text(&format!("{p_max:.0}W"));
     cr.move_to(6.0, top + plot_h);
     let _ = cr.show_text(&format!("{p_min:.0}W"));
 
-    // Temp axis labels (right, #F97316)
-    cr.set_source_rgba(249.0 / 255.0, 115.0 / 255.0, 22.0 / 255.0, 0.9);
     let t_max_label = format!("{t_max:.0}°C");
     let t_min_label = format!("{t_min:.0}°C");
-    cr.move_to((left + plot_w + 6.0).min(w - 36.0), top + 9.0);
+    let right_x = (left + plot_w + 8.0).min(w - 42.0);
+    cr.move_to(right_x, top + 9.0);
     let _ = cr.show_text(&t_max_label);
-    cr.move_to((left + plot_w + 6.0).min(w - 36.0), top + plot_h);
+    cr.move_to(right_x, top + plot_h);
     let _ = cr.show_text(&t_min_label);
 
-    // Legend / footer hint (#94A3B8)
-    cr.set_source_rgba(148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0, 0.85);
+    // Footer hint
+    cr.set_source_rgba(0.50, 0.54, 0.60, 0.78);
     cr.move_to(left, h - 6.0);
     let _ = cr.show_text("60s rolling window");
 
@@ -237,45 +336,35 @@ pub fn draw_telemetry_chart(
     );
 
     if power_pts.is_empty() && temp_pts.is_empty() {
-        cr.set_source_rgba(148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0, 0.7);
+        cr.set_source_rgba(0.50, 0.54, 0.60, 0.72);
         cr.move_to(left + 8.0, top + plot_h * 0.5);
         let _ = cr.show_text("Collecting telemetry samples...");
         return;
     }
 
-    // Translucent area fill + smooth line for Power (#38BDF8)
-    if power_pts.len() >= 2 {
-        let base_y = top + plot_h;
-        trace_smooth_line(cr, &power_pts);
-        let last = power_pts[power_pts.len() - 1];
-        let first = power_pts[0];
-        cr.line_to(last.0, base_y);
-        cr.line_to(first.0, base_y);
-        cr.close_path();
-        cr.set_source_rgba(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, 0.16);
-        let _ = cr.fill();
+    draw_series(
+        cr,
+        &power_pts,
+        top,
+        plot_h,
+        SeriesStyle {
+            rgb: (56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0),
+            top_alpha: 0.26,
+            bottom_alpha: 0.02,
+        },
+    );
 
-        trace_smooth_line(cr, &power_pts);
-        cr.set_source_rgb(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0);
-        cr.set_line_width(2.0);
-        let _ = cr.stroke();
-    } else if let Some(&(x, y)) = power_pts.first() {
-        cr.set_source_rgb(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0);
-        cr.arc(x, y, 3.0, 0.0, std::f64::consts::TAU);
-        let _ = cr.fill();
-    }
-
-    // Smooth line for Temperature (#F97316)
-    if temp_pts.len() >= 2 {
-        trace_smooth_line(cr, &temp_pts);
-        cr.set_source_rgb(249.0 / 255.0, 115.0 / 255.0, 22.0 / 255.0);
-        cr.set_line_width(2.0);
-        let _ = cr.stroke();
-    } else if let Some(&(x, y)) = temp_pts.first() {
-        cr.set_source_rgb(249.0 / 255.0, 115.0 / 255.0, 22.0 / 255.0);
-        cr.arc(x, y, 3.0, 0.0, std::f64::consts::TAU);
-        let _ = cr.fill();
-    }
+    draw_series(
+        cr,
+        &temp_pts,
+        top,
+        plot_h,
+        SeriesStyle {
+            rgb: (249.0 / 255.0, 115.0 / 255.0, 22.0 / 255.0),
+            top_alpha: 0.22,
+            bottom_alpha: 0.02,
+        },
+    );
 }
 
 #[cfg(test)]
@@ -347,6 +436,10 @@ mod tests {
         let empty = ChartBuffer::new();
         draw_telemetry_chart(&cr, 640, 240, &empty);
         draw_telemetry_chart(&cr, 0, 0, &empty);
+
+        let mut single = ChartBuffer::new();
+        single.push(35.0, 54.0);
+        draw_telemetry_chart(&cr, 640, 240, &single);
 
         let mut buf = ChartBuffer::new();
         for i in 0..30 {

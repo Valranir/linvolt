@@ -86,6 +86,9 @@ struct WindowController {
     apply_btn: gtk4::Button,
     save_btn: gtk4::Button,
     revert_btn: gtk4::Button,
+    apply_action: gtk4::gio::SimpleAction,
+    save_action: gtk4::gio::SimpleAction,
+    revert_action: gtk4::gio::SimpleAction,
     safe_mode_banner: adw::Banner,
     watchdog_row: gtk4::Box,
     watchdog_banner: adw::Banner,
@@ -132,6 +135,9 @@ impl WindowController {
         self.apply_btn.set_sensitive(controls_enabled);
         self.save_btn.set_sensitive(controls_enabled);
         self.revert_btn.set_sensitive(controls_enabled);
+        self.apply_action.set_enabled(controls_enabled);
+        self.save_action.set_enabled(controls_enabled);
+        self.revert_action.set_enabled(controls_enabled);
 
         self.safe_mode_banner.set_revealed(snap.safe_mode);
         self.watchdog_row.set_visible(snap.watchdog_active);
@@ -174,21 +180,21 @@ impl WindowController {
         let label = format_status_pill(snap);
         self.status_pill.set_text(label);
         for cls in [
-            "danger-accent",
-            "warning-accent",
-            "healthy-accent",
-            "power-accent",
+            "metric-danger",
+            "metric-warning",
+            "metric-healthy",
+            "metric-power",
         ] {
             self.status_pill.remove_css_class(cls);
         }
         let accent = if snap.safe_mode {
-            "danger-accent"
+            "metric-danger"
         } else if snap.dirty {
-            "warning-accent"
+            "metric-warning"
         } else if snap.is_mock {
-            "power-accent"
+            "metric-power"
         } else {
-            "healthy-accent"
+            "metric-healthy"
         };
         self.status_pill.add_css_class(accent);
     }
@@ -196,6 +202,40 @@ impl WindowController {
     fn refresh(&self, push_chart_sample: bool, force_reset_draft: bool) {
         match self.client.fetch_snapshot() {
             Ok(snap) => self.sync_from_snapshot(&snap, push_chart_sample, force_reset_draft),
+            Err(err) => {
+                self.dashboard_view.show_disconnected(&err);
+                self.show_toast(&err);
+            }
+        }
+    }
+
+    fn trigger_apply(&self) {
+        let draft = self.draft_profile.borrow().clone();
+        match self.client.apply_profile(&draft, false, true) {
+            Ok(_) => {
+                self.show_toast("Applied tuning settings (confirm within timeout)");
+                self.refresh(false, false);
+            }
+            Err(err) => self.show_toast(&err),
+        }
+    }
+
+    fn trigger_save(&self) {
+        match self.client.save_active_profile() {
+            Ok(()) => {
+                self.show_toast("Saved active profile settings");
+                self.refresh(false, true);
+            }
+            Err(err) => self.show_toast(&err),
+        }
+    }
+
+    fn trigger_revert(&self) {
+        match self.client.revert() {
+            Ok(()) => {
+                self.show_toast("Reverted to saved profile");
+                self.refresh(false, true);
+            }
             Err(err) => self.show_toast(&err),
         }
     }
@@ -208,7 +248,8 @@ pub fn build_main_window(
 ) -> adw::ApplicationWindow {
     install_css_provider();
 
-    let initial_snapshot = client.fetch_snapshot().ok();
+    let initial_fetch = client.fetch_snapshot();
+    let initial_snapshot = initial_fetch.as_ref().ok().cloned();
     let initial_active = initial_snapshot
         .as_ref()
         .map(|s| s.active_profile.clone())
@@ -259,7 +300,6 @@ pub fn build_main_window(
     let sidebar_toolbar = adw::ToolbarView::new();
     sidebar_toolbar.add_top_bar(&sidebar_header);
     sidebar_toolbar.set_content(Some(&sidebar_scroll));
-    sidebar_toolbar.add_css_class("sidebar-pane");
 
     let sidebar_page = adw::NavigationPage::builder()
         .title("linvolt")
@@ -280,15 +320,15 @@ pub fn build_main_window(
     let apply_btn = gtk4::Button::builder()
         .label("Apply")
         .css_classes(["suggested-action"])
-        .tooltip_text("Apply current profile settings with confirmation watchdog")
+        .tooltip_text("Apply current profile settings with confirmation watchdog (Ctrl+Enter)")
         .build();
     let save_btn = gtk4::Button::builder()
         .label("Save")
-        .tooltip_text("Persist active settings to profile configuration")
+        .tooltip_text("Persist active settings to profile configuration (Ctrl+S)")
         .build();
     let revert_btn = gtk4::Button::builder()
         .label("Revert")
-        .tooltip_text("Discard transient edits and restore saved profile")
+        .tooltip_text("Discard transient edits and restore saved profile (Ctrl+Z)")
         .build();
 
     let content_header = adw::HeaderBar::new();
@@ -305,7 +345,6 @@ pub fn build_main_window(
         .revealed(false)
         .build();
     safe_mode_banner.add_css_class("error");
-    safe_mode_banner.add_css_class("banner-safe-mode");
 
     let watchdog_banner = adw::Banner::builder()
         .title("Confirm new settings — reverting in 15s")
@@ -390,7 +429,6 @@ pub fn build_main_window(
     let content_body = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
         .spacing(0)
-        .css_classes(["main-canvas"])
         .build();
     content_body.append(&safe_mode_banner);
     content_body.append(&watchdog_row);
@@ -430,6 +468,10 @@ pub fn build_main_window(
     breakpoint.add_setter(&split_view, "collapsed", Some(&true.to_value()));
     window.add_breakpoint(breakpoint);
 
+    let apply_action = gtk4::gio::SimpleAction::new("apply", None);
+    let save_action = gtk4::gio::SimpleAction::new("save", None);
+    let revert_action = gtk4::gio::SimpleAction::new("revert", None);
+
     let controller = WindowController {
         client,
         draft_profile: Rc::new(RefCell::new(initial_draft)),
@@ -444,6 +486,9 @@ pub fn build_main_window(
         apply_btn,
         save_btn,
         revert_btn,
+        apply_action: apply_action.clone(),
+        save_action: save_action.clone(),
+        revert_action: revert_action.clone(),
         safe_mode_banner,
         watchdog_row,
         watchdog_banner,
@@ -452,11 +497,57 @@ pub fn build_main_window(
     };
     *controller_slot.borrow_mut() = Some(controller.clone());
 
-    if let Some(ref snap) = initial_snapshot {
-        controller.sync_from_snapshot(snap, true, true);
-    } else {
-        controller.refresh(true, true);
+    match initial_fetch {
+        Ok(ref snap) => controller.sync_from_snapshot(snap, true, true),
+        Err(ref err) => {
+            controller.dashboard_view.show_disconnected(err);
+            controller.show_toast(err);
+        }
     }
+
+    // Keyboard shortcuts: Ctrl+1..6 view navigation, Ctrl+Return apply, Ctrl+S save, Ctrl+Z revert
+    for (idx, item) in SIDEBAR_ITEMS.iter().enumerate() {
+        let action_name = format!("view-{}", idx + 1);
+        let accel = format!("<Control>{}", idx + 1);
+        let view_action = gtk4::gio::SimpleAction::new(&action_name, None);
+        let sidebar_ref = sidebar_list.clone();
+        let stack_ref = stack.clone();
+        let content_page_ref = content_page.clone();
+        let split_ref = split_view.clone();
+        let item_id = item.id;
+        let item_title = item.title;
+        view_action.connect_activate(move |_, _| {
+            if let Some(row) = sidebar_ref.row_at_index(idx as i32) {
+                sidebar_ref.select_row(Some(&row));
+            }
+            stack_ref.set_visible_child_name(item_id);
+            content_page_ref.set_title(item_title);
+            split_ref.set_show_content(true);
+        });
+        window.add_action(&view_action);
+        app.set_accels_for_action(&format!("win.{action_name}"), &[&accel]);
+    }
+
+    {
+        let ctrl = controller.clone();
+        apply_action.connect_activate(move |_, _| ctrl.trigger_apply());
+    }
+    window.add_action(&apply_action);
+    app.set_accels_for_action("win.apply", &["<Control>Return"]);
+
+    {
+        let ctrl = controller.clone();
+        save_action.connect_activate(move |_, _| ctrl.trigger_save());
+    }
+    window.add_action(&save_action);
+    app.set_accels_for_action("win.save", &["<Control>s"]);
+
+    {
+        let ctrl = controller.clone();
+        revert_action.connect_activate(move |_, _| ctrl.trigger_revert());
+    }
+    window.add_action(&revert_action);
+    app.set_accels_for_action("win.revert", &["<Control>z"]);
 
     // Sidebar selection -> switch stack page & update content title
     {
@@ -510,16 +601,9 @@ pub fn build_main_window(
     // Apply button
     {
         let ctrl = controller.clone();
-        ctrl.apply_btn.clone().connect_clicked(move |_| {
-            let draft = ctrl.draft_profile.borrow().clone();
-            match ctrl.client.apply_profile(&draft, false, true) {
-                Ok(_) => {
-                    ctrl.show_toast("Applied tuning settings (confirm within timeout)");
-                    ctrl.refresh(false, false);
-                }
-                Err(err) => ctrl.show_toast(&err),
-            }
-        });
+        ctrl.apply_btn
+            .clone()
+            .connect_clicked(move |_| ctrl.trigger_apply());
     }
 
     // Save button
@@ -527,13 +611,7 @@ pub fn build_main_window(
         let ctrl = controller.clone();
         ctrl.save_btn
             .clone()
-            .connect_clicked(move |_| match ctrl.client.save_active_profile() {
-                Ok(()) => {
-                    ctrl.show_toast("Saved active profile settings");
-                    ctrl.refresh(false, true);
-                }
-                Err(err) => ctrl.show_toast(&err),
-            });
+            .connect_clicked(move |_| ctrl.trigger_save());
     }
 
     // Revert button
@@ -541,13 +619,7 @@ pub fn build_main_window(
         let ctrl = controller.clone();
         ctrl.revert_btn
             .clone()
-            .connect_clicked(move |_| match ctrl.client.revert() {
-                Ok(()) => {
-                    ctrl.show_toast("Reverted to saved profile");
-                    ctrl.refresh(false, true);
-                }
-                Err(err) => ctrl.show_toast(&err),
-            });
+            .connect_clicked(move |_| ctrl.trigger_revert());
     }
 
     // Safe Mode banner: Exit Safe Mode
@@ -610,13 +682,23 @@ pub fn build_main_window(
     window
 }
 
-fn build_placeholder_page(icon_name: &str, title: &str, description: &str) -> adw::StatusPage {
-    adw::StatusPage::builder()
+fn build_placeholder_page(icon_name: &str, title: &str, description: &str) -> adw::Clamp {
+    let status_page = adw::StatusPage::builder()
         .icon_name(icon_name)
         .title(title)
         .description(description)
         .vexpand(true)
         .hexpand(true)
+        .build();
+
+    adw::Clamp::builder()
+        .maximum_size(920)
+        .tightening_threshold(600)
+        .margin_top(24)
+        .margin_bottom(24)
+        .margin_start(18)
+        .margin_end(18)
+        .child(&status_page)
         .build()
 }
 
