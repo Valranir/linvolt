@@ -55,6 +55,21 @@ fn io_err(path: &Path, source: std::io::Error) -> LinvoltError {
     }
 }
 
+fn sync_parent_dir(dir: &Path) -> Result<(), LinvoltError> {
+    let sync_dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let dir_file = std::fs::File::open(sync_dir).map_err(|e| io_err(sync_dir, e))?;
+    match dir_file.sync_all() {
+        Ok(()) => Ok(()),
+        // Some filesystems do not support fsync on directories (EINVAL).
+        Err(e) if e.kind() == ErrorKind::InvalidInput => Ok(()),
+        Err(e) => Err(io_err(sync_dir, e)),
+    }
+}
+
 fn write_atomic_synced(target: &Path, bytes: &[u8]) -> Result<(), LinvoltError> {
     let parent = target.parent().ok_or_else(|| {
         LinvoltError::InvalidConfig(format!(
@@ -62,7 +77,9 @@ fn write_atomic_synced(target: &Path, bytes: &[u8]) -> Result<(), LinvoltError> 
             target.display()
         ))
     })?;
-    std::fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
+    }
 
     let file_name = target.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
         LinvoltError::InvalidConfig(format!("invalid target path '{}'", target.display()))
@@ -80,6 +97,7 @@ fn write_atomic_synced(target: &Path, bytes: &[u8]) -> Result<(), LinvoltError> 
         file.sync_all().map_err(|e| io_err(&tmp_path, e))?;
         drop(file);
         std::fs::rename(&tmp_path, target).map_err(|e| io_err(target, e))?;
+        sync_parent_dir(parent)?;
         Ok(())
     })();
 
@@ -324,5 +342,26 @@ mod tests {
             defaults.pending_apply_path,
             Path::new("/var/lib/linvolt/pending_apply")
         );
+    }
+
+    #[test]
+    fn write_atomic_synced_syncs_parent_dir_and_overwrites_cleanly() {
+        let dir = TempDirGuard::new("atomic-sync");
+        let target = dir.path().join("nested/state.json");
+
+        write_atomic_synced(&target, b"first").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+
+        write_atomic_synced(&target, b"second").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second");
+
+        let entries: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["state.json".to_string()]);
+
+        // Empty parent path resolves to "." when syncing parent directory.
+        sync_parent_dir(Path::new("")).unwrap();
     }
 }
