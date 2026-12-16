@@ -101,6 +101,19 @@ pub fn compute_save_revert_sensitivity(
     (save_enabled, revert_enabled)
 }
 
+/// Returns `true` when the Apply button/action should be enabled and highlighted (`suggested-action`).
+pub fn compute_apply_sensitivity(safe_mode: bool, has_unapplied_edits: bool) -> bool {
+    !safe_mode && has_unapplied_edits
+}
+
+fn set_suggested_action(button: &gtk4::Button, active: bool) {
+    if active {
+        button.add_css_class("suggested-action");
+    } else {
+        button.remove_css_class("suggested-action");
+    }
+}
+
 /// Returns `true` when `sync_from_snapshot` should reset `draft_profile` and `applied_profile`.
 pub fn should_reset_draft(
     force_reset: bool,
@@ -234,14 +247,22 @@ impl WindowController {
         match snap_opt {
             Some(ref snap) => {
                 let controls_enabled = !snap.safe_mode;
+                let apply_enabled = compute_apply_sensitivity(snap.safe_mode, unapplied);
                 let (save_enabled, revert_enabled) =
                     compute_save_revert_sensitivity(snap.safe_mode, snap.dirty, unapplied);
 
                 self.profile_dropdown.set_sensitive(controls_enabled);
-                self.apply_btn.set_sensitive(controls_enabled);
-                self.apply_action.set_enabled(controls_enabled);
+                self.apply_btn.set_sensitive(apply_enabled);
+                self.apply_action.set_enabled(apply_enabled);
+                set_suggested_action(&self.apply_btn, apply_enabled);
+                self.apply_btn.set_tooltip_text(Some(if apply_enabled {
+                    "Apply current profile settings with confirmation watchdog (Ctrl+Enter)"
+                } else {
+                    "No pending edits to apply"
+                }));
                 self.save_btn.set_sensitive(save_enabled);
                 self.save_action.set_enabled(save_enabled);
+                set_suggested_action(&self.save_btn, save_enabled);
                 self.save_btn.set_tooltip_text(Some(if unapplied {
                     "Apply changes before saving to profile"
                 } else {
@@ -255,8 +276,10 @@ impl WindowController {
                 self.profile_dropdown.set_sensitive(false);
                 self.apply_btn.set_sensitive(false);
                 self.apply_action.set_enabled(false);
+                set_suggested_action(&self.apply_btn, false);
                 self.save_btn.set_sensitive(false);
                 self.save_action.set_enabled(false);
+                set_suggested_action(&self.save_btn, false);
                 self.revert_btn.set_sensitive(false);
                 self.revert_action.set_enabled(false);
             }
@@ -454,8 +477,7 @@ pub fn build_main_window(
 
     let apply_btn = gtk4::Button::builder()
         .label("Apply")
-        .css_classes(["suggested-action"])
-        .tooltip_text("Apply current profile settings with confirmation watchdog (Ctrl+Enter)")
+        .tooltip_text("No pending edits to apply")
         .build();
     let save_btn = gtk4::Button::builder()
         .label("Save")
@@ -960,6 +982,14 @@ mod tests {
             compute_save_revert_sensitivity(false, true, false),
             (true, true)
         );
+    }
+
+    #[test]
+    fn compute_apply_sensitivity_requires_unapplied_edits_and_no_safe_mode() {
+        assert!(!compute_apply_sensitivity(false, false));
+        assert!(compute_apply_sensitivity(false, true));
+        assert!(!compute_apply_sensitivity(true, false));
+        assert!(!compute_apply_sensitivity(true, true));
     }
 
     #[test]
