@@ -63,6 +63,11 @@ impl BenchRunTracker {
         delta
     }
 
+    /// Marks an aborted run as idle without altering `last_elapsed_secs`.
+    pub fn abort_run(&mut self) {
+        self.running = false;
+    }
+
     /// Captures peak power, peak temperature, and active/latched limit reasons while running.
     pub fn record_sample(&mut self, telemetry: &TelemetrySnapshot) {
         if !self.running {
@@ -238,10 +243,11 @@ impl BenchmarkView {
             .hexpand(true)
             .css_classes(["heading"])
             .build();
+        let (initial_err_text, initial_err_class) = format_errors_badge(0);
         let errors_badge = gtk4::Label::builder()
-            .label("0 Errors")
+            .label(&initial_err_text)
             .valign(gtk4::Align::Center)
-            .css_classes(["badge-clear", "metric-healthy"])
+            .css_classes([initial_err_class])
             .build();
         progress_header.append(&progress_title);
         progress_header.append(&errors_badge);
@@ -415,22 +421,33 @@ impl BenchmarkView {
             };
 
             let mut finished: Option<BenchResult> = None;
-            while let Ok(msg) = rx.try_recv() {
-                match msg {
-                    BenchMsg::Progress(p) => {
+            let mut disconnected = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(BenchMsg::Progress(p)) => {
                         let frac = f64::from(p).clamp(0.0, 1.0);
                         view.progress_bar.set_fraction(frac);
                         view.progress_bar
                             .set_text(Some(&format!("{:.0}%", frac * 100.0)));
                     }
-                    BenchMsg::Finished(res) => {
+                    Ok(BenchMsg::Finished(res)) => {
                         finished = Some(res);
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
                     }
                 }
             }
 
             if let Some(res) = finished {
                 view.apply_finished_result(&res);
+                return glib::ControlFlow::Break;
+            }
+
+            if disconnected {
+                view.handle_worker_disconnected();
                 return glib::ControlFlow::Break;
             }
 
@@ -468,7 +485,18 @@ impl BenchmarkView {
             "Completed with computational integrity errors!"
         };
         self.execution_row.set_subtitle(status_subtitle);
+        self.restore_idle_controls();
+    }
 
+    fn handle_worker_disconnected(&self) {
+        self.tracker.borrow_mut().abort_run();
+        *self.cancel_flag.borrow_mut() = None;
+        self.execution_row
+            .set_subtitle("Benchmark worker terminated unexpectedly");
+        self.restore_idle_controls();
+    }
+
+    fn restore_idle_controls(&self) {
         self.threads_row.set_sensitive(true);
         self.workload_row.set_sensitive(true);
         self.start_stop_btn.set_label("Start Benchmark");
@@ -554,18 +582,24 @@ fn build_stat_cell(title: &str, initial: &str, value_classes: &[&str]) -> (gtk4:
     (vbox, val_lbl)
 }
 
+/// Formats the integrity error badge text and CSS class (`"badge-healthy"` vs `"badge-active"`).
+pub fn format_errors_badge(errors: u64) -> (String, &'static str) {
+    if errors == 0 {
+        ("0 Errors".to_string(), "badge-healthy")
+    } else if errors == 1 {
+        ("1 Error".to_string(), "badge-active")
+    } else {
+        (format!("{errors} Errors"), "badge-active")
+    }
+}
+
 fn set_errors_badge(badge: &gtk4::Label, errors: u64) {
-    for cls in ["badge-clear", "badge-active", "metric-healthy"] {
+    for cls in ["badge-healthy", "badge-active"] {
         badge.remove_css_class(cls);
     }
-    if errors == 0 {
-        badge.set_text("0 Errors");
-        badge.add_css_class("badge-clear");
-        badge.add_css_class("metric-healthy");
-    } else {
-        badge.set_text(&format!("{errors} Errors"));
-        badge.add_css_class("badge-active");
-    }
+    let (text, css_class) = format_errors_badge(errors);
+    badge.set_text(&text);
+    badge.add_css_class(css_class);
 }
 
 #[cfg(test)]
@@ -659,5 +693,34 @@ mod tests {
         let delta = tracker.finish_run(4.50, false);
         assert!(delta.contains("-0.50 s"), "unexpected: {delta}");
         assert_eq!(tracker.last_elapsed_secs, Some(4.50));
+    }
+
+    #[test]
+    fn format_errors_badge_distinguishes_zero_singular_and_plural() {
+        assert_eq!(
+            format_errors_badge(0),
+            ("0 Errors".to_string(), "badge-healthy")
+        );
+        assert_eq!(
+            format_errors_badge(1),
+            ("1 Error".to_string(), "badge-active")
+        );
+        assert_eq!(
+            format_errors_badge(4),
+            ("4 Errors".to_string(), "badge-active")
+        );
+    }
+
+    #[test]
+    fn abort_run_resets_running_without_overwriting_last_elapsed() {
+        let mut tracker = BenchRunTracker::new();
+        tracker.begin_run();
+        assert_eq!(tracker.finish_run(6.0, false), "-- (first run)");
+
+        tracker.begin_run();
+        assert!(tracker.running);
+        tracker.abort_run();
+        assert!(!tracker.running);
+        assert_eq!(tracker.last_elapsed_secs, Some(6.0));
     }
 }

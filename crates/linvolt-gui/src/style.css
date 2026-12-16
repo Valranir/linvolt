@@ -70,6 +70,17 @@
   transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
 }
 
+.badge-healthy {
+  padding: 3px 9px;
+  border-radius: 9999px;
+  font-size: 0.8em;
+  font-weight: 700;
+  color: var(--success-color);
+  background-color: alpha(currentColor, 0.14);
+  border: 1px solid alpha(currentColor, 0.38);
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
 .bios-locked-badge {
   padding: 3px 9px;
   border-radius: 9999px;
