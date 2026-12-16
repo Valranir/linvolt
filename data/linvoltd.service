@@ -1,0 +1,28 @@
+[Unit]
+Description=linvolt Hardware-Safe Intel CPU Tuning Daemon
+Documentation=man:linvoltd(8)
+After=dbus.service upower.service systemd-logind.service
+Wants=dbus.service
+
+[Service]
+Type=dbus
+BusName=org.linvolt.Daemon1
+ExecStart=/usr/bin/linvoltd
+Restart=on-failure
+RestartSec=3
+
+# Ensure /run/linvolt, /var/lib/linvolt, and /etc/linvolt exist with clean ownership
+RuntimeDirectory=linvolt
+StateDirectory=linvolt
+ConfigurationDirectory=linvolt
+
+# Privilege and filesystem hardening
+CapabilityBoundingSet=CAP_SYS_RAWIO CAP_DAC_OVERRIDE
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ReadWritePaths=/etc/linvolt /var/lib/linvolt /run/linvolt /sys/class/powercap /sys/devices/system/cpu /dev/cpu
+
+[Install]
+WantedBy=multi-user.target
