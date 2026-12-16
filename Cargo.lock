@@ -354,8 +354,10 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "linvolt-core",
+ "serde",
  "serde_json",
  "toml",
+ "zbus",
 ]
 
 [[package]]

@@ -1,4 +1,4 @@
-//! CLI frontend for `linvolt-core`.
+//! CLI frontend for `linvolt-core` and `linvoltd` (`org.linvolt.Daemon1`).
 
 use std::error::Error;
 use std::io::Write;
@@ -9,7 +9,7 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand, ValueEnum};
 use linvolt_core::backend::linux::LinuxBackend;
 use linvolt_core::backend::mock::MockBackend;
-use linvolt_core::backend::{AccessMode, HardwareBackend};
+use linvolt_core::backend::{AccessMode, HardwareBackend, MsrAccess};
 use linvolt_core::bench::{run_benchmark, BenchConfig, BenchPreset};
 use linvolt_core::config::{Config, HardwareBaseline};
 use linvolt_core::error::LinvoltError;
@@ -19,6 +19,62 @@ use linvolt_core::telemetry::{PowerMeter, TelemetrySnapshot};
 use linvolt_core::thermal::{read_thermal, ThermalState};
 use linvolt_core::tpl::{read_tpl, TplState};
 use linvolt_core::{apply_resolved_profile, ApplyReport};
+use serde::Deserialize;
+
+const DAEMON_BUS_NAME: &str = "org.linvolt.Daemon1";
+
+#[zbus::proxy(
+    interface = "org.linvolt.Daemon1",
+    default_service = "org.linvolt.Daemon1",
+    default_path = "/org/linvolt/Daemon1",
+    gen_async = false,
+    gen_blocking = true
+)]
+trait Daemon1 {
+    fn get_status_json(&self) -> zbus::Result<String>;
+    fn list_profiles(&self) -> zbus::Result<Vec<String>>;
+    fn get_active_profile(&self) -> zbus::Result<String>;
+    fn get_safe_mode(&self) -> zbus::Result<bool>;
+    fn set_profile(&self, name: &str, allow_lock: bool) -> zbus::Result<String>;
+    fn apply_profile_json(
+        &self,
+        profile_json: &str,
+        allow_lock: bool,
+        with_watchdog: bool,
+    ) -> zbus::Result<String>;
+    fn confirm_apply(&self) -> zbus::Result<()>;
+    fn save_active_profile(&self) -> zbus::Result<()>;
+    fn revert(&self) -> zbus::Result<()>;
+    fn clear_safe_mode(&self) -> zbus::Result<()>;
+    fn clear_limit_reasons(&self) -> zbus::Result<()>;
+}
+
+#[derive(Debug, Deserialize)]
+struct WatchdogStatusView {
+    active: bool,
+    remaining_secs: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct HardwareStatusView {
+    access_mode: AccessMode,
+    msr_access: MsrAccess,
+    fivr: Option<Vec<PlaneReading>>,
+    tpl: Option<TplState>,
+    thermal: Option<ThermalState>,
+    hwp: Option<HwpState>,
+    telemetry: TelemetrySnapshot,
+    notes: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DaemonStatusView {
+    safe_mode: bool,
+    active_profile: String,
+    dirty: bool,
+    watchdog: WatchdogStatusView,
+    hardware: HardwareStatusView,
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -34,6 +90,10 @@ struct Cli {
     /// Access real Linux MSR and sysfs hardware directly (requires root).
     #[arg(long, global = true, conflicts_with = "mock")]
     direct: bool,
+
+    /// Connect to the user session D-Bus instead of the system bus.
+    #[arg(long, global = true)]
+    session_bus: bool,
 
     /// Force strict read-only backend mode (rejects all writes).
     #[arg(long, global = true)]
@@ -62,14 +122,39 @@ enum Commands {
         #[arg(long)]
         profile: String,
 
-        /// Path to TOML configuration file (defaults to built-in config).
+        /// Path to TOML configuration file (defaults to built-in or daemon config).
         #[arg(long)]
         config: Option<PathBuf>,
 
         /// Opt in to setting hardware lock bits (e.g., MSR 0x610 bit 63).
         #[arg(long)]
         allow_lock: bool,
+
+        /// Skip the daemon rollback watchdog when applying a custom profile via D-Bus.
+        #[arg(long)]
+        no_confirm: bool,
     },
+
+    /// Manage tuning profiles via linvoltd (or built-in profiles in --mock/--direct mode).
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
+    },
+
+    /// Inspect or clear crash-guard Safe Mode in linvoltd.
+    SafeMode {
+        #[command(subcommand)]
+        action: SafeModeAction,
+    },
+
+    /// Confirm a pending transient apply on linvoltd before the watchdog reverts.
+    Confirm,
+
+    /// Persist the active transient profile to linvoltd's configuration file.
+    Save,
+
+    /// Revert linvoltd to the previous profile state.
+    Revert,
 
     /// Run deterministic multi-threaded CPU stability benchmark (TS Bench).
     Bench {
@@ -81,6 +166,31 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = CliBenchPreset::Standard)]
         preset: CliBenchPreset,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProfileAction {
+    /// List available tuning profiles.
+    List,
+
+    /// Activate a named profile on linvoltd (or apply in --mock/--direct mode).
+    Set {
+        /// Profile name to activate.
+        name: String,
+
+        /// Opt in to setting hardware lock bits (e.g., MSR 0x610 bit 63).
+        #[arg(long)]
+        allow_lock: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SafeModeAction {
+    /// Query whether crash-guard Safe Mode is currently active.
+    Status,
+
+    /// Clear crash-guard Safe Mode and apply the startup profile.
+    Clear,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -121,23 +231,60 @@ fn build_backend(cli: &Cli) -> Option<Box<dyn HardwareBackend>> {
     }
 }
 
-fn require_backend_or_notice(
-    cli: &Cli,
-) -> Result<Option<Box<dyn HardwareBackend>>, Box<dyn Error>> {
-    let backend = build_backend(cli);
-    if backend.is_none() {
-        let msg = "linvoltd D-Bus daemon is not yet implemented (Phase 2). Pass --mock for simulated hardware or --direct (as root) for direct Linux access.";
-        if cli.json {
-            let payload = serde_json::json!({
-                "status": "unimplemented",
-                "message": msg,
-            });
-            println!("{}", serde_json::to_string_pretty(&payload)?);
-        } else {
-            println!("{msg}");
-        }
+/// Refuses `--direct` hardware writes when `linvoltd` owns `org.linvolt.Daemon1` on system D-Bus.
+fn check_direct_write_guard<F>(
+    read_only: bool,
+    dry_run: bool,
+    daemon_running_check: F,
+) -> Result<(), Box<dyn Error>>
+where
+    F: FnOnce() -> Result<bool, Box<dyn Error>>,
+{
+    if read_only || dry_run {
+        return Ok(());
     }
-    Ok(backend)
+    if daemon_running_check()? {
+        return Err(format!(
+            "refusing --direct write while linvoltd is active on system D-Bus ({DAEMON_BUS_NAME}); omit --direct to use D-Bus mode or stop linvoltd first"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn is_daemon_running_on_system_bus() -> Result<bool, Box<dyn Error>> {
+    let Ok(conn) = zbus::blocking::Connection::system() else {
+        return Ok(false);
+    };
+    let Ok(proxy) = zbus::blocking::fdo::DBusProxy::new(&conn) else {
+        return Ok(false);
+    };
+    let name: zbus::names::BusName<'_> = DAEMON_BUS_NAME.try_into()?;
+    Ok(proxy.name_has_owner(name).unwrap_or(false))
+}
+
+fn enforce_direct_write_guard_if_needed(cli: &Cli) -> Result<(), Box<dyn Error>> {
+    if cli.direct {
+        check_direct_write_guard(cli.read_only, cli.dry_run, is_daemon_running_on_system_bus)?;
+    }
+    Ok(())
+}
+
+fn connect_daemon(session_bus: bool) -> Result<Daemon1Proxy<'static>, Box<dyn Error>> {
+    let bus_label = if session_bus { "session" } else { "system" };
+    let conn = if session_bus {
+        zbus::blocking::Connection::session()
+    } else {
+        zbus::blocking::Connection::system()
+    }
+    .map_err(|err| format!("failed to connect to {bus_label} D-Bus for linvoltd: {err}"))?;
+
+    Daemon1Proxy::new(&conn)
+        .map_err(|err| format!("failed to create {DAEMON_BUS_NAME} proxy: {err}").into())
+}
+
+fn wrap_dbus_err(action: &str, err: zbus::Error) -> Box<dyn Error> {
+    format!("linvoltd D-Bus {action} failed (is linvoltd running?): {err}").into()
 }
 
 fn run_status(backend: &dyn HardwareBackend, json: bool) -> Result<(), Box<dyn Error>> {
@@ -213,14 +360,58 @@ fn run_status(backend: &dyn HardwareBackend, json: bool) -> Result<(), Box<dyn E
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
-        print_status_human(backend, &fivr, &tpl, &thermal, &hwp, &telemetry, &notes);
+        println!(
+            "linvolt {} (mode: {}, msr: {})",
+            linvolt_core::crate_version(),
+            backend.access_mode(),
+            backend.msr_access()
+        );
+        print_hardware_sections_human(&fivr, &tpl, &thermal, &hwp, &telemetry, &notes);
     }
 
     Ok(())
 }
 
-fn print_status_human(
-    backend: &dyn HardwareBackend,
+fn run_dbus_status(session_bus: bool, json: bool) -> Result<(), Box<dyn Error>> {
+    let proxy = connect_daemon(session_bus)?;
+    let raw = proxy
+        .get_status_json()
+        .map_err(|err| wrap_dbus_err("GetStatusJson", err))?;
+
+    if json {
+        let parsed: serde_json::Value = serde_json::from_str(&raw)?;
+        println!("{}", serde_json::to_string_pretty(&parsed)?);
+        return Ok(());
+    }
+
+    let status: DaemonStatusView = serde_json::from_str(&raw)?;
+    let watchdog_desc = if status.watchdog.active {
+        format!("active ({}s left)", status.watchdog.remaining_secs)
+    } else {
+        "inactive".to_string()
+    };
+    println!(
+        "linvolt {} (daemon, profile: {}, safe_mode: {}, dirty: {}, watchdog: {}, mode: {}, msr: {})",
+        linvolt_core::crate_version(),
+        status.active_profile,
+        status.safe_mode,
+        status.dirty,
+        watchdog_desc,
+        status.hardware.access_mode,
+        status.hardware.msr_access
+    );
+    print_hardware_sections_human(
+        &status.hardware.fivr,
+        &status.hardware.tpl,
+        &status.hardware.thermal,
+        &status.hardware.hwp,
+        &status.hardware.telemetry,
+        &status.hardware.notes,
+    );
+    Ok(())
+}
+
+fn print_hardware_sections_human(
     fivr: &Option<Vec<PlaneReading>>,
     tpl: &Option<TplState>,
     thermal: &Option<ThermalState>,
@@ -228,13 +419,6 @@ fn print_status_human(
     telemetry: &TelemetrySnapshot,
     notes: &[String],
 ) {
-    println!(
-        "linvolt {} (mode: {}, msr: {})",
-        linvolt_core::crate_version(),
-        backend.access_mode(),
-        backend.msr_access()
-    );
-
     println!("\nFIVR Voltage Offsets:");
     match fivr {
         Some(readings) => {
@@ -360,6 +544,20 @@ fn load_config(path: Option<PathBuf>) -> Result<Config, Box<dyn Error>> {
     }
 }
 
+fn print_apply_output(
+    mode: AccessMode,
+    profile_name: &str,
+    report: &ApplyReport,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(report)?);
+    } else {
+        print_apply_human(mode, profile_name, report);
+    }
+    Ok(())
+}
+
 fn run_apply(
     backend: &dyn HardwareBackend,
     profile_name: &str,
@@ -380,12 +578,131 @@ fn run_apply(
     let resolved = profile.resolve_with_baseline(&baseline);
     let report = apply_resolved_profile(backend, &resolved, allow_lock)?;
 
-    if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+    print_apply_output(backend.access_mode(), profile_name, &report, json)
+}
+
+fn run_dbus_apply(
+    session_bus: bool,
+    profile_name: &str,
+    config_path: Option<PathBuf>,
+    allow_lock: bool,
+    no_confirm: bool,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
+    let proxy = connect_daemon(session_bus)?;
+    let with_watchdog = !no_confirm;
+
+    let (report_json, used_watchdog) = if let Some(path) = config_path {
+        let cfg = load_config(Some(path))?;
+        let profile = cfg.profiles.get(profile_name).ok_or_else(|| {
+            let available: Vec<&str> = cfg.profiles.keys().map(String::as_str).collect();
+            format!(
+                "profile '{profile_name}' not found (available: {})",
+                available.join(", ")
+            )
+        })?;
+        let profile_json = serde_json::to_string(profile)?;
+        let report = proxy
+            .apply_profile_json(&profile_json, allow_lock, with_watchdog)
+            .map_err(|err| wrap_dbus_err("ApplyProfileJson", err))?;
+        (report, with_watchdog)
     } else {
-        print_apply_human(backend.access_mode(), profile_name, &report);
+        let report = proxy
+            .set_profile(profile_name, allow_lock)
+            .map_err(|err| wrap_dbus_err("SetProfile", err))?;
+        (report, false)
+    };
+
+    let report: ApplyReport = serde_json::from_str(&report_json)?;
+    print_apply_output(AccessMode::ReadWrite, profile_name, &report, json)?;
+    if used_watchdog && !json {
+        println!(
+            "\nWatchdog active: run `linvolt-cli confirm` to keep changes or `linvolt-cli revert` to roll back."
+        );
+    }
+    Ok(())
+}
+
+fn run_dbus_profile_set(
+    session_bus: bool,
+    profile_name: &str,
+    allow_lock: bool,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
+    let proxy = connect_daemon(session_bus)?;
+    let report_json = proxy
+        .set_profile(profile_name, allow_lock)
+        .map_err(|err| wrap_dbus_err("SetProfile", err))?;
+    let report: ApplyReport = serde_json::from_str(&report_json)?;
+    print_apply_output(AccessMode::ReadWrite, profile_name, &report, json)
+}
+
+fn run_profile_list(cli: &Cli) -> Result<(), Box<dyn Error>> {
+    if cli.mock || cli.direct {
+        let cfg = Config::default_builtin();
+        let profiles: Vec<String> = cfg.profiles.keys().cloned().collect();
+        if cli.json {
+            let payload = serde_json::json!({
+                "active_profile": serde_json::Value::Null,
+                "profiles": profiles,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else {
+            println!("Built-in profiles:");
+            for name in profiles {
+                println!("  {name}");
+            }
+        }
+        return Ok(());
     }
 
+    let proxy = connect_daemon(cli.session_bus)?;
+    let profiles = proxy
+        .list_profiles()
+        .map_err(|err| wrap_dbus_err("ListProfiles", err))?;
+    let active = proxy
+        .get_active_profile()
+        .map_err(|err| wrap_dbus_err("GetActiveProfile", err))?;
+
+    if cli.json {
+        let payload = serde_json::json!({
+            "active_profile": active,
+            "profiles": profiles,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!("Profiles:");
+        for name in profiles {
+            if name == active {
+                println!("* {name} (active)");
+            } else {
+                println!("  {name}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_daemon_mode(cli: &Cli, command_name: &str) -> Result<(), Box<dyn Error>> {
+    if cli.mock || cli.direct {
+        return Err(format!(
+            "'{command_name}' requires the linvoltd daemon; omit --mock and --direct"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn print_action_ok(action: &str, human_msg: &str, json: bool) -> Result<(), Box<dyn Error>> {
+    if json {
+        let payload = serde_json::json!({
+            "status": "ok",
+            "action": action,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!("{human_msg}");
+    }
     Ok(())
 }
 
@@ -468,33 +785,195 @@ fn run_bench(
     Ok(())
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
-    let cli = Cli::parse();
-
+fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
     match &cli.command {
-        Commands::Status => {
-            let Some(backend) = require_backend_or_notice(&cli)? else {
-                return Ok(());
-            };
-            run_status(&*backend, cli.json)
-        }
+        Commands::Status => match build_backend(cli) {
+            Some(backend) => run_status(&*backend, cli.json),
+            None => run_dbus_status(cli.session_bus, cli.json),
+        },
         Commands::Apply {
             profile,
             config,
             allow_lock,
-        } => {
-            let Some(backend) = require_backend_or_notice(&cli)? else {
-                return Ok(());
-            };
-            run_apply(&*backend, profile, config.clone(), *allow_lock, cli.json)
+            no_confirm,
+        } => match build_backend(cli) {
+            Some(backend) => {
+                enforce_direct_write_guard_if_needed(cli)?;
+                run_apply(&*backend, profile, config.clone(), *allow_lock, cli.json)
+            }
+            None => run_dbus_apply(
+                cli.session_bus,
+                profile,
+                config.clone(),
+                *allow_lock,
+                *no_confirm,
+                cli.json,
+            ),
+        },
+        Commands::Profile { action } => match action {
+            ProfileAction::List => run_profile_list(cli),
+            ProfileAction::Set { name, allow_lock } => match build_backend(cli) {
+                Some(backend) => {
+                    enforce_direct_write_guard_if_needed(cli)?;
+                    run_apply(&*backend, name, None, *allow_lock, cli.json)
+                }
+                None => run_dbus_profile_set(cli.session_bus, name, *allow_lock, cli.json),
+            },
+        },
+        Commands::SafeMode { action } => {
+            require_daemon_mode(cli, "safe-mode")?;
+            let proxy = connect_daemon(cli.session_bus)?;
+            match action {
+                SafeModeAction::Status => {
+                    let active = proxy
+                        .get_safe_mode()
+                        .map_err(|err| wrap_dbus_err("GetSafeMode", err))?;
+                    if cli.json {
+                        let payload = serde_json::json!({ "safe_mode": active });
+                        println!("{}", serde_json::to_string_pretty(&payload)?);
+                    } else {
+                        println!("Safe Mode: {}", if active { "ACTIVE" } else { "inactive" });
+                    }
+                    Ok(())
+                }
+                SafeModeAction::Clear => {
+                    proxy
+                        .clear_safe_mode()
+                        .map_err(|err| wrap_dbus_err("ClearSafeMode", err))?;
+                    if cli.json {
+                        let payload = serde_json::json!({
+                            "status": "ok",
+                            "safe_mode": false,
+                        });
+                        println!("{}", serde_json::to_string_pretty(&payload)?);
+                    } else {
+                        println!("Safe Mode cleared.");
+                    }
+                    Ok(())
+                }
+            }
+        }
+        Commands::Confirm => {
+            require_daemon_mode(cli, "confirm")?;
+            let proxy = connect_daemon(cli.session_bus)?;
+            proxy
+                .confirm_apply()
+                .map_err(|err| wrap_dbus_err("ConfirmApply", err))?;
+            print_action_ok("confirm", "Pending profile apply confirmed.", cli.json)
+        }
+        Commands::Save => {
+            require_daemon_mode(cli, "save")?;
+            let proxy = connect_daemon(cli.session_bus)?;
+            proxy
+                .save_active_profile()
+                .map_err(|err| wrap_dbus_err("SaveActiveProfile", err))?;
+            print_action_ok("save", "Active profile saved to configuration.", cli.json)
+        }
+        Commands::Revert => {
+            require_daemon_mode(cli, "revert")?;
+            let proxy = connect_daemon(cli.session_bus)?;
+            proxy.revert().map_err(|err| wrap_dbus_err("Revert", err))?;
+            print_action_ok("revert", "Reverted to previous profile.", cli.json)
         }
         Commands::Bench { threads, preset } => run_bench(*threads, *preset, cli.json),
     }
 }
 
 fn main() {
-    if let Err(err) = run() {
-        eprintln!("error: {err}");
+    let cli = Cli::parse();
+    if let Err(err) = run(&cli) {
+        if cli.json {
+            let payload = serde_json::json!({
+                "status": "error",
+                "error": err.to_string(),
+            });
+            println!("{payload}");
+        } else {
+            eprintln!("error: {err}");
+        }
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn direct_write_guard_skips_dbus_check_for_read_only_and_dry_run() {
+        let calls = AtomicUsize::new(0);
+        let check = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        };
+
+        assert!(check_direct_write_guard(true, false, check).is_ok());
+        assert!(check_direct_write_guard(false, true, check).is_ok());
+        assert!(check_direct_write_guard(true, true, check).is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn direct_write_guard_allows_when_daemon_is_not_running() {
+        let calls = AtomicUsize::new(0);
+        let res = check_direct_write_guard(false, false, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        });
+        assert!(res.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn direct_write_guard_refuses_when_daemon_is_active_on_dbus() {
+        let err = check_direct_write_guard(false, false, || Ok(true))
+            .expect_err("expected refusal when linvoltd is active");
+        let msg = err.to_string();
+        assert!(msg.contains("linvoltd"), "msg: {msg}");
+        assert!(msg.contains(DAEMON_BUS_NAME), "msg: {msg}");
+        assert!(msg.contains("--direct"), "msg: {msg}");
+    }
+
+    #[test]
+    fn direct_write_guard_propagates_check_error() {
+        let err = check_direct_write_guard(false, false, || Err("bus error".into()))
+            .expect_err("expected error propagation");
+        assert!(err.to_string().contains("bus error"));
+    }
+
+    #[test]
+    fn daemon_status_view_deserializes_linvoltd_json_shape() {
+        let mock = MockBackend::new_i5_13450hx(AccessMode::ReadWrite);
+        let mut meter = PowerMeter::new();
+        let telemetry = TelemetrySnapshot::capture(&mock, &mut meter);
+        let payload = serde_json::json!({
+            "safe_mode": false,
+            "active_profile": "Balanced",
+            "dirty": true,
+            "watchdog": {
+                "active": true,
+                "remaining_secs": 12
+            },
+            "hardware": {
+                "access_mode": AccessMode::ReadWrite,
+                "msr_access": MsrAccess::Available,
+                "fivr": [],
+                "tpl": serde_json::Value::Null,
+                "thermal": serde_json::Value::Null,
+                "hwp": serde_json::Value::Null,
+                "telemetry": telemetry,
+                "notes": ["sample note"]
+            }
+        });
+        let raw = serde_json::to_string(&payload).unwrap();
+        let parsed: DaemonStatusView = serde_json::from_str(&raw).unwrap();
+        assert!(!parsed.safe_mode);
+        assert_eq!(parsed.active_profile, "Balanced");
+        assert!(parsed.dirty);
+        assert!(parsed.watchdog.active);
+        assert_eq!(parsed.watchdog.remaining_secs, 12);
+        assert_eq!(parsed.hardware.notes, vec!["sample note"]);
     }
 }

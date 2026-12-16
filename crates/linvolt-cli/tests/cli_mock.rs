@@ -2,11 +2,13 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-fn run_cli(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_linvolt-cli"))
-        .args(args)
-        .output()
-        .expect("failed to execute linvolt-cli")
+fn run_cli_with_env(args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_linvolt-cli"));
+    cmd.args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("failed to execute linvolt-cli")
 }
 
 #[test]
@@ -141,23 +143,8 @@ fn bench_json_runs_and_reports_zero_errors() {
     assert!(elapsed > 0.0, "expected elapsed_secs > 0.0, got {elapsed}");
 }
 
-#[test]
-fn status_without_backend_flag_exits_cleanly_with_helpful_message() {
-    let out = run_cli(&["status"]);
-    assert!(
-        out.status.success(),
-        "expected clean exit, stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        combined.contains("--direct") && combined.contains("--mock"),
-        "expected helpful message noting --direct and --mock, got:\n{combined}"
-    );
+fn run_cli(args: &[&str]) -> Output {
+    run_cli_with_env(args, &[])
 }
 
 #[test]
@@ -245,21 +232,150 @@ fn mock_status_dry_run_json_skips_fivr_readback_with_note() {
 }
 
 #[test]
-fn status_and_apply_without_backend_emit_valid_json_when_json_flag_set() {
+fn mock_profile_list_json_outputs_builtin_profiles() {
+    let out = run_cli(&["--mock", "--json", "profile", "list"]);
+    assert!(
+        out.status.success(),
+        "expected success, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let json: Value = serde_json::from_slice(&out.stdout).expect("stdout must be valid JSON");
+    assert!(json["active_profile"].is_null());
+    let profiles = json["profiles"]
+        .as_array()
+        .expect("profiles must be an array");
+    for expected in ["Default", "Balanced", "Performance", "Battery"] {
+        assert!(
+            profiles.iter().any(|p| p == expected),
+            "expected '{expected}' in {profiles:?}"
+        );
+    }
+}
+
+#[test]
+fn mock_profile_set_dry_run_json_outputs_apply_report() {
+    let out = run_cli(&[
+        "--mock",
+        "--dry-run",
+        "--json",
+        "profile",
+        "set",
+        "Performance",
+    ]);
+    assert!(
+        out.status.success(),
+        "expected success, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let json: Value = serde_json::from_slice(&out.stdout).expect("stdout must be valid JSON");
+    let msr_plans = json["msr_plans"]
+        .as_array()
+        .expect("msr_plans must be an array");
+    assert!(msr_plans.iter().any(|p| p["register"] == 0x150));
+    assert!(msr_plans.iter().any(|p| p["register"] == 0x610));
+}
+
+#[test]
+fn new_subcommands_and_flags_parse_help_cleanly() {
     for args in [
-        vec!["--json", "status"],
-        vec!["--json", "apply", "--profile", "Performance"],
+        vec!["--help"],
+        vec!["apply", "--help"],
+        vec!["profile", "--help"],
+        vec!["profile", "list", "--help"],
+        vec!["profile", "set", "--help"],
+        vec!["safe-mode", "--help"],
+        vec!["safe-mode", "clear", "--help"],
+        vec!["safe-mode", "status", "--help"],
+        vec!["confirm", "--help"],
+        vec!["save", "--help"],
+        vec!["revert", "--help"],
     ] {
         let out = run_cli(&args);
         assert!(
             out.status.success(),
-            "expected clean exit for {args:?}, stderr: {}",
+            "expected help success for {args:?}, stderr: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let json: Value = serde_json::from_slice(&out.stdout).expect("stdout must be valid JSON");
-        assert_eq!(json["status"], "unimplemented");
-        assert!(json["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("--mock") && m.contains("--direct")));
+    }
+
+    let root_help = String::from_utf8_lossy(&run_cli(&["--help"]).stdout).into_owned();
+    assert!(root_help.contains("--session-bus"), "{root_help}");
+    let apply_help = String::from_utf8_lossy(&run_cli(&["apply", "--help"]).stdout).into_owned();
+    assert!(apply_help.contains("--no-confirm"), "{apply_help}");
+}
+
+#[test]
+fn daemon_only_commands_reject_mock_mode() {
+    for args in [
+        vec!["--mock", "safe-mode", "clear"],
+        vec!["--mock", "safe-mode", "status"],
+        vec!["--mock", "confirm"],
+        vec!["--mock", "save"],
+        vec!["--mock", "revert"],
+    ] {
+        let out = run_cli(&args);
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for {args:?} under --mock"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("linvoltd"),
+            "expected message mentioning linvoltd for {args:?}, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn offline_dbus_emits_clear_error_and_valid_json_when_json_flag_set() {
+    let env = [(
+        "DBUS_SESSION_BUS_ADDRESS",
+        "unix:path=/nonexistent-linvolt-test-bus",
+    )];
+
+    let human_out = run_cli_with_env(&["--session-bus", "status"], &env);
+    assert!(!human_out.status.success());
+    let stderr = String::from_utf8_lossy(&human_out.stderr);
+    assert!(
+        stderr.contains("D-Bus") || stderr.contains("linvoltd"),
+        "expected clear D-Bus error, got: {stderr}"
+    );
+
+    for args in [
+        vec!["--session-bus", "--json", "status"],
+        vec!["--session-bus", "--json", "profile", "list"],
+        vec!["--session-bus", "--json", "profile", "set", "Balanced"],
+        vec!["--session-bus", "--json", "safe-mode", "status"],
+        vec!["--session-bus", "--json", "safe-mode", "clear"],
+        vec!["--session-bus", "--json", "confirm"],
+        vec!["--session-bus", "--json", "save"],
+        vec!["--session-bus", "--json", "revert"],
+        vec![
+            "--session-bus",
+            "--json",
+            "apply",
+            "--profile",
+            "Performance",
+        ],
+    ] {
+        let out = run_cli_with_env(&args, &env);
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for offline D-Bus {args:?}"
+        );
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "stdout must be valid JSON for {args:?} ({e}):\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        assert_eq!(json["status"], "error", "got {json} for {args:?}");
+        assert!(
+            json["error"].as_str().is_some_and(|s| !s.is_empty()),
+            "expected non-empty error string in {json} for {args:?}"
+        );
     }
 }
