@@ -6,6 +6,7 @@
 {
   packages = [
     pkgs.git
+    pkgs.gnumake
     pkgs.pkg-config
     pkgs.gtk4
     pkgs.libadwaita

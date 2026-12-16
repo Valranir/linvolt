@@ -13,7 +13,7 @@ use libadwaita::prelude::*;
 use linvolt_core::bench::{run_benchmark, BenchConfig, BenchPreset, BenchResult};
 use linvolt_core::telemetry::TelemetrySnapshot;
 
-const WORKLOAD_LABELS: [&str; 3] = ["Quick (8M)", "Standard (64M)", "Extended (256M)"];
+const WORKLOAD_LABELS: [&str; 3] = ["Quick (32M)", "Standard (256M)", "Extended (960M)"];
 const POLL_INTERVAL_MS: u64 = 80;
 
 enum BenchMsg {
@@ -197,7 +197,7 @@ impl BenchmarkView {
         let workload_model = gtk4::StringList::new(&WORKLOAD_LABELS);
         let workload_row = adw::ComboRow::builder()
             .title("Workload")
-            .subtitle("Compute iterations per worker thread")
+            .subtitle("Fixed total compute steps split across worker threads")
             .model(&workload_model)
             .selected(0)
             .build();

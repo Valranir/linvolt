@@ -9,26 +9,26 @@ use serde::{Deserialize, Serialize};
 
 const CHUNK_ITERS: u64 = 4096;
 
-/// Benchmark duration preset controlling per-thread compute iterations.
+/// Benchmark duration preset controlling total compute iterations across all threads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BenchPreset {
-    /// Quick stability check (`8_000_000` steps per thread).
+    /// Quick stability check (`32_000_000` total steps).
     Quick,
-    /// Standard stability check (`64_000_000` steps per thread).
+    /// Standard stability check (`256_000_000` total steps).
     Standard,
-    /// Extended stability check (`256_000_000` steps per thread).
+    /// Extended stability check (`960_000_000` total steps).
     Extended,
-    /// Custom step count per thread (primarily for fast unit tests).
+    /// Custom total step count (primarily for fast unit tests).
     Custom(u64),
 }
 
 impl BenchPreset {
-    /// Returns the number of deterministic compute steps per worker thread.
+    /// Returns the fixed total number of deterministic compute steps split across worker threads.
     pub fn iterations(self) -> u64 {
         match self {
-            Self::Quick => 8_000_000,
-            Self::Standard => 64_000_000,
-            Self::Extended => 256_000_000,
+            Self::Quick => 32_000_000,
+            Self::Standard => 256_000_000,
+            Self::Extended => 960_000_000,
             Self::Custom(iters) => iters,
         }
     }
@@ -58,18 +58,22 @@ struct WorkerState {
 }
 
 impl WorkerState {
-    fn from_thread_idx(thread_idx: usize) -> Self {
-        let seed = (thread_idx as u64)
+    fn from_chunk_idx(chunk_idx: u64) -> Self {
+        let seed = chunk_idx
             .wrapping_add(1)
             .wrapping_mul(0x9E37_79B9_7F4A_7C15);
         Self {
             hash: seed ^ 0xCBF2_9CE4_8422_2325,
-            acc: ((thread_idx % 17) as f64) * 0.25 + 1.0,
+            acc: ((chunk_idx % 17) as f64) * 0.25 + 1.0,
         }
     }
 
-    fn finalize_checksum(self) -> u64 {
-        self.hash ^ self.acc.to_bits()
+    fn finalize_checksum(self, chunk_idx: u64) -> u64 {
+        self.hash
+            ^ self.acc.to_bits()
+            ^ chunk_idx
+                .wrapping_add(1)
+                .wrapping_mul(0x517C_C1B7_2722_0A95)
     }
 }
 
@@ -82,17 +86,16 @@ struct WorkerOutcome {
 
 #[inline(never)]
 fn run_chunk(
-    thread_idx: usize,
+    chunk_idx: u64,
     start_step: u64,
     end_step: u64,
     mut state: WorkerState,
 ) -> WorkerState {
     const FNV_PRIME: u64 = 0x0100_0000_01B3;
-    let thread_salt =
-        (thread_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xBF58_476D_1CE4_E5B9;
+    let chunk_salt = chunk_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xBF58_476D_1CE4_E5B9;
 
     for step in start_step..end_step {
-        let mixed = step.wrapping_add(thread_salt);
+        let mixed = step.wrapping_add(chunk_salt);
         state.hash ^= mixed;
         state.hash = state.hash.wrapping_mul(FNV_PRIME);
         state.hash = state.hash.rotate_left(13) ^ (state.hash >> 17);
@@ -121,52 +124,56 @@ fn report_progress(
 }
 
 fn run_worker(
-    thread_idx: usize,
     total_iters: u64,
-    total_work: f64,
+    total_chunks: u64,
+    next_chunk: &AtomicU64,
     cancel: &AtomicBool,
     completed_total: &AtomicU64,
     progress_guard: &Mutex<f32>,
     on_progress: &(dyn Fn(f32) + Send + Sync),
 ) -> WorkerOutcome {
-    let mut state_a = WorkerState::from_thread_idx(thread_idx);
-    let mut state_b = state_a;
+    let mut worker_checksum = 0u64;
     let mut errors = 0u64;
     let mut cancelled = false;
-    let mut step = 0u64;
+    let total_work = total_iters as f64;
 
-    while step < total_iters {
+    loop {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
             break;
         }
 
-        let end_step = (step + CHUNK_ITERS).min(total_iters);
-        state_a = run_chunk(thread_idx, step, end_step, state_a);
-        state_b = run_chunk(thread_idx, step, end_step, black_box(state_b));
+        let chunk_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+        if chunk_idx >= total_chunks {
+            break;
+        }
+
+        let start_step = chunk_idx * CHUNK_ITERS;
+        let end_step = (start_step + CHUNK_ITERS).min(total_iters);
+        let initial = WorkerState::from_chunk_idx(chunk_idx);
+        let state_a = run_chunk(chunk_idx, start_step, end_step, initial);
+        let state_b = run_chunk(chunk_idx, start_step, end_step, black_box(initial));
 
         if state_a != state_b {
             errors = errors.saturating_add(1);
-            // Resync from primary state after recording silent corruption so subsequent chunks keep testing.
-            state_b = state_a;
         }
 
-        let chunk_len = end_step - step;
+        worker_checksum ^= state_a.finalize_checksum(chunk_idx);
+
+        let chunk_len = end_step - start_step;
         let done = completed_total.fetch_add(chunk_len, Ordering::Relaxed) + chunk_len;
         let progress = ((done as f64) / total_work).clamp(0.0, 1.0) as f32;
         report_progress(progress_guard, progress, on_progress);
-
-        step = end_step;
     }
 
     WorkerOutcome {
-        checksum: state_a.finalize_checksum(),
+        checksum: worker_checksum,
         errors,
         cancelled,
     }
 }
 
-/// Runs a deterministic multi-threaded CPU benchmark with dual-pass silent-corruption detection.
+/// Runs a deterministic multi-threaded CPU benchmark splitting a fixed total workload across workers.
 pub fn run_benchmark(
     cfg: BenchConfig,
     cancel: Arc<AtomicBool>,
@@ -190,22 +197,24 @@ pub fn run_benchmark(
         };
     }
 
-    let total_work = (threads as f64) * (total_iters as f64);
+    let total_chunks = total_iters.div_ceil(CHUNK_ITERS);
+    let next_chunk = AtomicU64::new(0);
     let completed_total = AtomicU64::new(0);
     let progress_guard = Mutex::new(0.0f32);
 
     let outcomes = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(threads);
-        for thread_idx in 0..threads {
+        for _ in 0..threads {
+            let next_chunk_ref = &next_chunk;
             let cancel_ref = cancel.as_ref();
             let completed_ref = &completed_total;
             let progress_guard_ref = &progress_guard;
             let on_progress_ref = &on_progress;
             handles.push(scope.spawn(move || {
                 run_worker(
-                    thread_idx,
                     total_iters,
-                    total_work,
+                    total_chunks,
+                    next_chunk_ref,
                     cancel_ref,
                     completed_ref,
                     progress_guard_ref,
@@ -224,9 +233,8 @@ pub fn run_benchmark(
     let mut total_errors = 0u64;
     let mut any_cancelled = false;
 
-    for (idx, outcome) in outcomes.into_iter().enumerate() {
-        combined_checksum = combined_checksum.wrapping_mul(0x0100_0000_01B3)
-            ^ outcome.checksum.rotate_left(((idx as u32) * 7) % 64);
+    for outcome in outcomes {
+        combined_checksum ^= outcome.checksum;
         total_errors = total_errors.saturating_add(outcome.errors);
         any_cancelled |= outcome.cancelled;
     }
@@ -314,10 +322,34 @@ mod tests {
 
     #[test]
     fn preset_iteration_counts_match_spec() {
-        assert_eq!(BenchPreset::Quick.iterations(), 8_000_000);
-        assert_eq!(BenchPreset::Standard.iterations(), 64_000_000);
-        assert_eq!(BenchPreset::Extended.iterations(), 256_000_000);
+        assert_eq!(BenchPreset::Quick.iterations(), 32_000_000);
+        assert_eq!(BenchPreset::Standard.iterations(), 256_000_000);
+        assert_eq!(BenchPreset::Extended.iterations(), 960_000_000);
         assert_eq!(BenchPreset::Custom(123).iterations(), 123);
+    }
+
+    #[test]
+    fn fixed_total_workload_produces_identical_checksum_across_thread_counts() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let r1 = run_benchmark(
+            BenchConfig {
+                threads: 1,
+                preset: BenchPreset::Custom(100_000),
+            },
+            cancel.clone(),
+            |_| {},
+        );
+        let r4 = run_benchmark(
+            BenchConfig {
+                threads: 4,
+                preset: BenchPreset::Custom(100_000),
+            },
+            cancel,
+            |_| {},
+        );
+        assert_eq!(r1.errors, 0);
+        assert_eq!(r4.errors, 0);
+        assert_eq!(r1.checksum, r4.checksum);
     }
 
     #[test]

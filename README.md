@@ -73,29 +73,22 @@
   sudo pacman -S --needed base-devel pkgconf gtk4 libadwaita rust
   ```
 
-#### Build & Install Binaries and System Assets
+#### Build & Install
 
 ```bash
 cargo build --release --workspace
-
-# Install binaries (data/linvoltd.service expects /usr/bin/linvoltd)
-sudo install -Dm755 target/release/linvoltd /usr/bin/linvoltd
-sudo install -Dm755 target/release/linvolt-cli /usr/bin/linvolt-cli
-sudo install -Dm755 target/release/linvolt-gui /usr/bin/linvolt-gui
-
-# Install systemd, D-Bus, Polkit, desktop entry, and icon assets
-sudo install -Dm644 data/linvoltd.service /etc/systemd/system/linvoltd.service
-sudo install -Dm644 data/org.linvolt.Daemon1.conf /etc/dbus-1/system.d/org.linvolt.Daemon1.conf
-sudo install -Dm644 data/org.linvolt.policy /usr/share/polkit-1/actions/org.linvolt.policy
-sudo install -Dm644 data/org.linvolt.Linvolt.desktop /usr/share/applications/org.linvolt.Linvolt.desktop
-sudo install -Dm644 data/org.linvolt.Linvolt.svg /usr/share/icons/hicolor/scalable/apps/org.linvolt.Linvolt.svg
-
-# Load the msr kernel module and enable linvoltd
-sudo modprobe msr
-echo "msr" | sudo tee /etc/modules-load.d/linvolt-msr.conf
-sudo systemctl daemon-reload
-sudo systemctl enable --now linvoltd
+sudo make install
 ```
+
+This installs the `linvoltd`, `linvolt-cli`, and `linvolt-gui` binaries, registers the systemd service, D-Bus system bus policy, Polkit actions, desktop entry, and icon, loads the `msr` kernel module, and enables `linvoltd`.
+
+To uninstall cleanly:
+
+```bash
+sudo make uninstall
+```
+
+*(Distro packagers can pass `DESTDIR=/path/to/pkgroot PREFIX=/usr` to `make install`.)*
 
 ---
 
