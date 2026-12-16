@@ -131,25 +131,65 @@ The module automatically loads the `msr` kernel module, enables Polkit and UPowe
 
 ---
 
-## Safe Verification Workflow
+## CLI Reference (`linvolt-cli`)
 
-Always validate behavior in mock or read-only modes before applying live changes:
+By default, `linvolt-cli` communicates with the `linvoltd` system daemon over D-Bus (prompting via Polkit when needed, with no `sudo` required). Run `linvolt-cli --help` or `linvolt-cli <command> --help` (for example `linvolt-cli set --help`) to inspect all flags.
+
+| Command | Description |
+|---|---|
+| `linvolt-cli status` | Read live FIVR offsets, PL1/PL2 (MSR & MMIO), thermals, HWP/EPP, and Limit Reasons |
+| `linvolt-cli set [FLAGS]` | Adjust individual voltage, power limit, thermal, or EPP values directly |
+| `linvolt-cli apply --profile <NAME>` | Apply a profile (`--config <PATH>` for a custom TOML file; `--no-confirm` to skip watchdog) |
+| `linvolt-cli profile list` | List available profiles and show the active profile |
+| `linvolt-cli profile set <NAME>` | Switch the active daemon profile |
+| `linvolt-cli confirm` | Confirm a pending transient `set` / `apply` before the 15s rollback timer expires |
+| `linvolt-cli save` | Persist the currently applied profile settings to `/etc/linvolt/config.toml` |
+| `linvolt-cli revert` | Roll back unsaved transient settings to the last saved profile |
+| `linvolt-cli safe-mode status \| clear` | Inspect or exit crash-guard Safe Mode without touching hardware |
+| `linvolt-cli bench [--threads N] [--preset quick\|standard\|extended]` | Run the deterministic fixed-workload CPU stability test (TS Bench) |
+
+### Common CLI Examples
 
 ```bash
-# 1. Pure in-memory mock testing (zero hardware access, no root needed)
-linvolt-cli --mock status
-linvolt-cli --mock apply --profile Balanced
-linvolt-cli --mock bench --preset quick
-linvolt-gui --mock
+# Inspect live CPU telemetry, limits, and active profile
+linvolt-cli status
 
-# 2. Read-only and dry-run hardware inspection (no MSR/sysfs writes)
+# Change PL1 to 65 W with clamping and MMIO sync, then confirm & save
+linvolt-cli set --pl1 65 --pl1-clamp true --sync-mmio true
+linvolt-cli confirm
+linvolt-cli save
+
+# Apply Core and Cache undervolts, test stability, then confirm or revert
+linvolt-cli set --core -50 --cache -40
+linvolt-cli bench --preset quick
+linvolt-cli confirm    # or: linvolt-cli revert
+
+# Adjust Speed Shift EPP and PROCHOT offset (e.g. 5 C below TjMax)
+linvolt-cli set --epp performance --prochot-offset 5
+
+# Switch between built-in profiles
+linvolt-cli profile list
+linvolt-cli profile set Performance
+```
+
+*(Global flags `--json` produces machine-readable output. Advanced diagnostics flags `--direct --read-only` and `--direct --dry-run` inspect or preview exact MSR hex diffs as root without running `linvoltd`.)*
+
+---
+
+## Diagnostics & Safe Verification
+
+For dry-run MSR hex inspection without `linvoltd` (or developer testing):
+
+```bash
+# Inspect real hardware safely without modifying any MSRs or sysfs
 sudo linvolt-cli --direct --read-only status
+
+# Preview exact 64-bit MSR hex changes before writing anything
+sudo linvolt-cli --direct --dry-run set --pl1 65 --core -50
 sudo linvolt-cli --direct --dry-run apply --profile Balanced
 
-# 3. Daemon D-Bus status & Safe Mode checks (unprivileged client -> linvoltd)
-linvolt-cli status
-linvolt-cli profile list
-linvolt-cli safe-mode status
+# Unprivileged developer preview without hardware access
+linvolt-gui --mock
 ```
 
 ---

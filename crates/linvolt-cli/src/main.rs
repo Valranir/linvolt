@@ -1,23 +1,26 @@
 //! CLI frontend for `linvolt-core` and `linvoltd` (`org.linvolt.Daemon1`).
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use linvolt_core::backend::linux::LinuxBackend;
 use linvolt_core::backend::mock::MockBackend;
 use linvolt_core::backend::{AccessMode, HardwareBackend, MsrAccess};
 use linvolt_core::bench::{run_benchmark, BenchConfig, BenchPreset};
-use linvolt_core::config::{Config, HardwareBaseline};
+use linvolt_core::config::{Config, HardwareBaseline, Profile};
 use linvolt_core::error::LinvoltError;
 use linvolt_core::fivr::{read_plane, PlaneReading, VoltagePlane};
-use linvolt_core::hwp::{read_hwp, HwpState};
+use linvolt_core::hwp::{read_hwp, HwpConfig, HwpState};
 use linvolt_core::telemetry::{PowerMeter, TelemetrySnapshot};
-use linvolt_core::thermal::{read_thermal, ThermalState};
-use linvolt_core::tpl::{read_tpl, TplState};
+use linvolt_core::thermal::{read_thermal, ThermalConfig, ThermalState};
+use linvolt_core::tpl::{
+    read_tpl, PowerLimit, TplConfig, TplState, MAX_POWER_WATTS, MIN_POWER_WATTS,
+};
 use linvolt_core::{apply_resolved_profile, ApplyReport};
 use serde::Deserialize;
 
@@ -83,8 +86,8 @@ struct DaemonStatusView {
     about = "Hardware-safe Intel CPU tuning CLI"
 )]
 struct Cli {
-    /// Use the in-memory mock hardware backend instead of real hardware.
-    #[arg(long, global = true)]
+    /// Use the in-memory mock hardware backend (for development/testing).
+    #[arg(long, global = true, hide = true)]
     mock: bool,
 
     /// Access real Linux MSR and sysfs hardware directly (requires root).
@@ -115,6 +118,9 @@ struct Cli {
 enum Commands {
     /// Read current FIVR, TPL, thermal, HWP, and telemetry status.
     Status,
+
+    /// Set individual voltage, power limit, thermal, or HWP parameters directly.
+    Set(SetArgs),
 
     /// Apply a named tuning profile from configuration.
     Apply {
@@ -166,6 +172,119 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = CliBenchPreset::Standard)]
         preset: CliBenchPreset,
     },
+}
+
+#[derive(Debug, Clone, Args)]
+struct SetArgs {
+    /// CPU Core voltage offset in mV (e.g., --core -50, range [-250, 0]).
+    #[arg(long, allow_hyphen_values = true, value_name = "MV")]
+    core: Option<f64>,
+
+    /// Intel GPU voltage offset in mV (range [-250, 0]).
+    #[arg(long, allow_hyphen_values = true, value_name = "MV")]
+    gpu: Option<f64>,
+
+    /// CPU Cache / Ring voltage offset in mV (range [-250, 0]).
+    #[arg(long, allow_hyphen_values = true, value_name = "MV")]
+    cache: Option<f64>,
+
+    /// System Agent / Uncore voltage offset in mV (range [-250, 0]).
+    #[arg(long, allow_hyphen_values = true, value_name = "MV")]
+    uncore: Option<f64>,
+
+    /// Analog I/O voltage offset in mV (range [-250, 0]).
+    #[arg(long, allow_hyphen_values = true, value_name = "MV")]
+    analog_io: Option<f64>,
+
+    /// Sustained package power limit PL1 in watts (5..300 W).
+    #[arg(long, value_name = "WATTS")]
+    pl1: Option<f64>,
+
+    /// PL1 averaging time window tau in seconds.
+    #[arg(long, value_name = "SECS")]
+    pl1_tau: Option<f64>,
+
+    /// Enable or disable PL1 (true/false).
+    #[arg(long, value_name = "BOOL")]
+    pl1_enable: Option<bool>,
+
+    /// Enable or disable PL1 clamping below requested P-state (true/false).
+    #[arg(long, value_name = "BOOL")]
+    pl1_clamp: Option<bool>,
+
+    /// Short-burst package power limit PL2 in watts (5..300 W).
+    #[arg(long, value_name = "WATTS")]
+    pl2: Option<f64>,
+
+    /// PL2 averaging time window tau in seconds.
+    #[arg(long, value_name = "SECS")]
+    pl2_tau: Option<f64>,
+
+    /// Enable or disable PL2 (true/false).
+    #[arg(long, value_name = "BOOL")]
+    pl2_enable: Option<bool>,
+
+    /// Enable or disable PL2 clamping (true/false).
+    #[arg(long, value_name = "BOOL")]
+    pl2_clamp: Option<bool>,
+
+    /// Mirror PL1/PL2 limits to intel-rapl-mmio sysfs (true/false).
+    #[arg(long, value_name = "BOOL")]
+    sync_mmio: Option<bool>,
+
+    /// Enable or disable BD PROCHOT (true/false).
+    #[arg(long, value_name = "BOOL")]
+    bd_prochot: Option<bool>,
+
+    /// PROCHOT offset below factory TjMax in C (0..63).
+    #[arg(long, value_name = "CELSIUS")]
+    prochot_offset: Option<u8>,
+
+    /// Disable Intel Turbo Boost (true/false).
+    #[arg(long, value_name = "BOOL")]
+    disable_turbo: Option<bool>,
+
+    /// Speed Shift Energy Performance Preference (e.g., performance, balance_performance, balance_power, power, or 0..255).
+    #[arg(long, value_name = "VALUE")]
+    epp: Option<String>,
+
+    /// Opt in to setting hardware lock bits (e.g., MSR 0x610 bit 63).
+    #[arg(long)]
+    allow_lock: bool,
+
+    /// Skip the daemon 15s rollback watchdog when applying via linvoltd.
+    #[arg(long)]
+    no_confirm: bool,
+}
+
+impl SetArgs {
+    fn has_any_setting(&self) -> bool {
+        self.has_fivr() || self.has_tpl() || self.has_thermal() || self.epp.is_some()
+    }
+
+    fn has_fivr(&self) -> bool {
+        self.core.is_some()
+            || self.gpu.is_some()
+            || self.cache.is_some()
+            || self.uncore.is_some()
+            || self.analog_io.is_some()
+    }
+
+    fn has_tpl(&self) -> bool {
+        self.pl1.is_some()
+            || self.pl1_tau.is_some()
+            || self.pl1_enable.is_some()
+            || self.pl1_clamp.is_some()
+            || self.pl2.is_some()
+            || self.pl2_tau.is_some()
+            || self.pl2_enable.is_some()
+            || self.pl2_clamp.is_some()
+            || self.sync_mmio.is_some()
+    }
+
+    fn has_thermal(&self) -> bool {
+        self.bd_prochot.is_some() || self.prochot_offset.is_some() || self.disable_turbo.is_some()
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -623,6 +742,188 @@ fn print_apply_output(
     Ok(())
 }
 
+fn clamp_hw_power_limit(mut limit: PowerLimit) -> PowerLimit {
+    if !limit.watts.is_finite() {
+        limit.watts = MIN_POWER_WATTS;
+    } else {
+        limit.watts = limit.watts.clamp(MIN_POWER_WATTS, MAX_POWER_WATTS);
+    }
+    if !limit.tau_secs.is_finite() || limit.tau_secs <= 0.0 {
+        limit.tau_secs = 1.0;
+    }
+    limit
+}
+
+fn build_profile_from_set_args(
+    args: &SetArgs,
+    current_fivr: Option<&[PlaneReading]>,
+    current_tpl: Option<&TplState>,
+    current_thermal: Option<&ThermalState>,
+) -> Result<Profile, Box<dyn Error>> {
+    if !args.has_any_setting() {
+        return Err(
+            "no settings specified; run 'linvolt-cli set --help' to see available options".into(),
+        );
+    }
+
+    let mut fivr = BTreeMap::new();
+    if let Some(readings) = current_fivr {
+        for r in readings {
+            if r.offset_mv.is_finite() {
+                fivr.insert(r.plane, r.offset_mv.clamp(-250.0, 0.0));
+            }
+        }
+    }
+    for (plane, val) in [
+        (VoltagePlane::Core, args.core),
+        (VoltagePlane::Gpu, args.gpu),
+        (VoltagePlane::Cache, args.cache),
+        (VoltagePlane::Uncore, args.uncore),
+        (VoltagePlane::AnalogIo, args.analog_io),
+    ] {
+        if let Some(mv) = val {
+            fivr.insert(plane, mv);
+        }
+    }
+
+    let tpl = if args.has_tpl() {
+        let base_pl1 = current_tpl
+            .map(|t| clamp_hw_power_limit(t.pl1.clone()))
+            .unwrap_or(PowerLimit {
+                watts: 45.0,
+                tau_secs: 28.0,
+                enabled: true,
+                clamped: true,
+            });
+        let base_pl2 = current_tpl
+            .map(|t| clamp_hw_power_limit(t.pl2.clone()))
+            .unwrap_or(PowerLimit {
+                watts: 90.0,
+                tau_secs: 0.00244,
+                enabled: true,
+                clamped: false,
+            });
+        let base_sync_mmio = current_tpl
+            .map(|t| t.mmio_pl1_w.is_some() || t.mmio_pl2_w.is_some())
+            .unwrap_or(false);
+
+        Some(TplConfig {
+            pl1: Some(PowerLimit {
+                watts: args.pl1.unwrap_or(base_pl1.watts),
+                tau_secs: args.pl1_tau.unwrap_or(base_pl1.tau_secs),
+                enabled: args.pl1_enable.unwrap_or(base_pl1.enabled),
+                clamped: args.pl1_clamp.unwrap_or(base_pl1.clamped),
+            }),
+            pl2: Some(PowerLimit {
+                watts: args.pl2.unwrap_or(base_pl2.watts),
+                tau_secs: args.pl2_tau.unwrap_or(base_pl2.tau_secs),
+                enabled: args.pl2_enable.unwrap_or(base_pl2.enabled),
+                clamped: args.pl2_clamp.unwrap_or(base_pl2.clamped),
+            }),
+            sync_mmio: args.sync_mmio.unwrap_or(base_sync_mmio),
+            allow_lock: args.allow_lock,
+        })
+    } else {
+        None
+    };
+
+    let thermal = if args.has_thermal() {
+        Some(ThermalConfig {
+            bd_prochot_enabled: args
+                .bd_prochot
+                .or_else(|| current_thermal.map(|t| t.bd_prochot_enabled)),
+            prochot_offset_c: args
+                .prochot_offset
+                .or_else(|| current_thermal.map(|t| t.prochot_offset_c)),
+            turbo_disabled: args
+                .disable_turbo
+                .or_else(|| current_thermal.map(|t| t.turbo_disabled)),
+        })
+    } else {
+        None
+    };
+
+    let hwp = args.epp.as_ref().map(|epp| HwpConfig {
+        epp: Some(epp.clone()),
+        p_core_freq: None,
+        e_core_freq: None,
+        global_freq: None,
+    });
+
+    Ok(Profile {
+        fivr,
+        tpl,
+        thermal,
+        hwp,
+    })
+}
+
+fn run_set(
+    backend: &dyn HardwareBackend,
+    args: &SetArgs,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
+    if !args.has_any_setting() {
+        return Err(
+            "no settings specified; run 'linvolt-cli set --help' to see available options".into(),
+        );
+    }
+
+    let mut current_fivr = Vec::new();
+    for plane in VoltagePlane::ALL {
+        match read_plane(backend, plane) {
+            Ok(reading) => current_fivr.push(reading),
+            Err(LinvoltError::ReadOnlyMode | LinvoltError::MsrUnavailable(_)) => break,
+            Err(err) => return Err(Box::new(err)),
+        }
+    }
+    let current_tpl = read_tpl(backend).ok();
+    let current_thermal = read_thermal(backend).ok();
+
+    let profile = build_profile_from_set_args(
+        args,
+        (!current_fivr.is_empty()).then_some(current_fivr.as_slice()),
+        current_tpl.as_ref(),
+        current_thermal.as_ref(),
+    )?;
+
+    let baseline = HardwareBaseline::capture(backend)?;
+    let resolved = profile.resolve_with_baseline(&baseline);
+    let report = apply_resolved_profile(backend, &resolved, args.allow_lock)?;
+    print_apply_output(backend.access_mode(), "custom (set)", &report, json)
+}
+
+fn run_dbus_set(
+    client: &dyn DaemonClient,
+    args: &SetArgs,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
+    if !args.has_any_setting() {
+        return Err(
+            "no settings specified; run 'linvolt-cli set --help' to see available options".into(),
+        );
+    }
+
+    let status: DaemonStatusView = serde_json::from_str(&client.get_status_json()?)?;
+    let profile = build_profile_from_set_args(
+        args,
+        status.hardware.fivr.as_deref(),
+        status.hardware.tpl.as_ref(),
+        status.hardware.thermal.as_ref(),
+    )?;
+    let profile_json = serde_json::to_string(&profile)?;
+    let with_watchdog = !args.no_confirm;
+    let report_json = client.apply_profile_json(&profile_json, args.allow_lock, with_watchdog)?;
+    let report: ApplyReport = serde_json::from_str(&report_json)?;
+    print_apply_output(AccessMode::ReadWrite, &status.active_profile, &report, json)?;
+    if with_watchdog && !json {
+        println!(
+            "\nWatchdog active: run `linvolt-cli confirm` to keep changes, `linvolt-cli save` to persist, or `linvolt-cli revert` to roll back."
+        );
+    }
+    Ok(())
+}
+
 fn run_apply(
     backend: &dyn HardwareBackend,
     profile_name: &str,
@@ -737,6 +1038,7 @@ fn run_dbus_profile_list(client: &dyn DaemonClient, json: bool) -> Result<(), Bo
 
 fn mutating_dbus_command_name(cmd: &Commands) -> Option<&'static str> {
     match cmd {
+        Commands::Set(_) => Some("set"),
         Commands::Apply { .. } => Some("apply"),
         Commands::Profile {
             action: ProfileAction::Set { .. },
@@ -783,6 +1085,7 @@ fn run_dbus_command(cli: &Cli, client: &dyn DaemonClient) -> Result<(), Box<dyn 
 
     match &cli.command {
         Commands::Status => run_dbus_status(client, cli.json),
+        Commands::Set(args) => run_dbus_set(client, args, cli.json),
         Commands::Apply {
             profile,
             config,
@@ -953,6 +1256,10 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
     if let Some(backend) = build_backend(cli) {
         return match &cli.command {
             Commands::Status => run_status(&*backend, cli.json),
+            Commands::Set(args) => {
+                enforce_direct_write_guard_if_needed(cli)?;
+                run_set(&*backend, args, cli.json)
+            }
             Commands::Apply {
                 profile,
                 config,
@@ -1198,7 +1505,8 @@ mod tests {
 
     #[test]
     fn dbus_mode_rejects_read_only_and_dry_run_on_mutating_commands_with_zero_rpcs() {
-        let mutating_invocations: [&[&str]; 6] = [
+        let mutating_invocations: [&[&str]; 7] = [
+            &["set", "--pl1", "65"],
             &["apply", "--profile", "Performance"],
             &["profile", "set", "Performance"],
             &["safe-mode", "clear"],
@@ -1296,6 +1604,38 @@ mod tests {
                 "set_profile:Battery:allow_lock=false",
                 "apply_profile_json:allow_lock=false:with_watchdog=true",
                 "apply_profile_json:allow_lock=true:with_watchdog=false",
+            ]
+        );
+    }
+
+    #[test]
+    fn dbus_set_preserves_existing_fivr_and_applies_merged_profile() {
+        let client = MockDaemonClient::new();
+        let err = run_dbus_command(&parse_cli(&["set"]), &client)
+            .expect_err("expected empty set to fail");
+        assert!(err.to_string().contains("no settings specified"));
+
+        run_dbus_command(
+            &parse_cli(&[
+                "set",
+                "--pl1",
+                "65",
+                "--pl1-clamp",
+                "true",
+                "--sync-mmio",
+                "true",
+                "--core",
+                "-50",
+            ]),
+            &client,
+        )
+        .unwrap();
+
+        assert_eq!(
+            client.calls(),
+            vec![
+                "get_status_json",
+                "apply_profile_json:allow_lock=false:with_watchdog=true",
             ]
         );
     }

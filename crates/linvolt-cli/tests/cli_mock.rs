@@ -281,6 +281,7 @@ fn mock_profile_set_dry_run_json_outputs_apply_report() {
 fn new_subcommands_and_flags_parse_help_cleanly() {
     for args in [
         vec!["--help"],
+        vec!["set", "--help"],
         vec!["apply", "--help"],
         vec!["profile", "--help"],
         vec!["profile", "list", "--help"],
@@ -302,8 +303,49 @@ fn new_subcommands_and_flags_parse_help_cleanly() {
 
     let root_help = String::from_utf8_lossy(&run_cli(&["--help"]).stdout).into_owned();
     assert!(root_help.contains("--session-bus"), "{root_help}");
+    assert!(root_help.contains("set"), "{root_help}");
+    let set_help = String::from_utf8_lossy(&run_cli(&["set", "--help"]).stdout).into_owned();
+    assert!(set_help.contains("--core"), "{set_help}");
+    assert!(set_help.contains("--pl1"), "{set_help}");
+    assert!(set_help.contains("--pl1-clamp"), "{set_help}");
+    assert!(set_help.contains("--sync-mmio"), "{set_help}");
     let apply_help = String::from_utf8_lossy(&run_cli(&["apply", "--help"]).stdout).into_owned();
     assert!(apply_help.contains("--no-confirm"), "{apply_help}");
+}
+
+#[test]
+fn mock_set_dry_run_tunes_fivr_and_tpl_and_rejects_overvolt() {
+    let out = run_cli(&[
+        "--mock",
+        "--dry-run",
+        "--json",
+        "set",
+        "--core",
+        "-50",
+        "--pl1",
+        "65",
+        "--pl1-clamp",
+        "true",
+        "--sync-mmio",
+        "true",
+    ]);
+    assert!(
+        out.status.success(),
+        "expected success, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).expect("stdout must be valid JSON");
+    let msr_plans = json["msr_plans"].as_array().expect("msr_plans array");
+    assert!(msr_plans.iter().any(|p| p["register"] == 0x150));
+    assert!(msr_plans.iter().any(|p| p["register"] == 0x610));
+
+    let bad = run_cli(&["--mock", "set", "--core", "10"]);
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("safety") || stderr.contains("Safety"),
+        "expected safety rejection for positive voltage, got: {stderr}"
+    );
 }
 
 #[test]
