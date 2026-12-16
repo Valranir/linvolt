@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-test-build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install GTK4 and Libadwaita development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests (headless mock-only)
+        env:
+          DISPLAY: ""
+          WAYLAND_DISPLAY: ""
+        run: cargo test --workspace
+
+      - name: Build workspace
+        run: cargo build --workspace
+
+      - name: Validate XML assets in data/
+        run: |
+          python3 -c "import xml.etree.ElementTree as ET, glob; files = sorted(glob.glob('data/*.policy') + glob.glob('data/*.conf') + glob.glob('data/*.svg')); assert files, 'no XML files matched'; [ET.parse(p) for p in files]; print('Validated XML files:', files)"

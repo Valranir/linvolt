@@ -9,6 +9,9 @@ devenv.local.yaml
 # pre-commit
 .pre-commit-config.yaml
 
+# Agent local hooks/scripts
+.agents/
+
 # Rust / Cargo
 /target
 
