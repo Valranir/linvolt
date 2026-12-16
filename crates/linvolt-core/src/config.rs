@@ -1,0 +1,554 @@
+//! TOML profile configuration, hardware baseline capture, validation, and profile application.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::backend::{AccessMode, HardwareBackend, MsrWritePlan, SysfsWritePlan};
+use crate::error::LinvoltError;
+use crate::fivr::{apply_plane, encode_offset_mv, ApplyPlaneResult, VoltagePlane};
+use crate::hwp::{apply_hwp, read_hwp, CoreDomain, FreqBounds, HwpConfig, HwpState};
+use crate::thermal::{
+    apply_thermal, read_thermal, ThermalConfig, ThermalState, MAX_PROCHOT_OFFSET_C,
+};
+use crate::tpl::{
+    apply_tpl, read_tpl, PowerLimit, TplConfig, TplState, MAX_POWER_WATTS, MIN_POWER_WATTS,
+};
+
+/// Current configuration schema version.
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+
+/// Top-level `linvolt` TOML configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Config {
+    pub schema_version: u32,
+    pub enforce_interval_secs: u64,
+    pub confirm_timeout_secs: u64,
+    pub ac_profile: String,
+    pub battery_profile: String,
+    pub profiles: BTreeMap<String, Profile>,
+}
+
+/// Named hardware tuning profile (`None` fields fall back to [`HardwareBaseline`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Profile {
+    #[serde(default)]
+    pub fivr: BTreeMap<VoltagePlane, f64>,
+    pub tpl: Option<TplConfig>,
+    pub thermal: Option<ThermalConfig>,
+    pub hwp: Option<HwpConfig>,
+}
+
+/// Captured hardware baseline state used when resolving partial profiles.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HardwareBaseline {
+    pub tpl: TplState,
+    pub thermal: ThermalState,
+    pub hwp: HwpState,
+}
+
+/// Fully resolved profile ready to be applied to a [`HardwareBackend`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedProfile {
+    pub fivr: BTreeMap<VoltagePlane, f64>,
+    pub tpl: TplConfig,
+    pub thermal: ThermalConfig,
+    pub hwp: HwpConfig,
+}
+
+/// Outcome of applying a [`ResolvedProfile`] to a [`HardwareBackend`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApplyReport {
+    pub fivr: Vec<ApplyPlaneResult>,
+    pub msr_plans: Vec<MsrWritePlan>,
+    pub sysfs_plans: Vec<SysfsWritePlan>,
+}
+
+fn zero_fivr_map() -> BTreeMap<VoltagePlane, f64> {
+    VoltagePlane::ALL.into_iter().map(|p| (p, 0.0)).collect()
+}
+
+fn validate_power_limit(limit: &PowerLimit, label: &str) -> Result<(), LinvoltError> {
+    if !limit.watts.is_finite() || !(MIN_POWER_WATTS..=MAX_POWER_WATTS).contains(&limit.watts) {
+        return Err(LinvoltError::SafetyViolation(format!(
+            "{label} power {} W outside allowed range [{MIN_POWER_WATTS}, {MAX_POWER_WATTS}] W",
+            limit.watts
+        )));
+    }
+    if !limit.tau_secs.is_finite() || limit.tau_secs <= 0.0 {
+        return Err(LinvoltError::SafetyViolation(format!(
+            "{label} time window {} s must be finite and > 0",
+            limit.tau_secs
+        )));
+    }
+    Ok(())
+}
+
+fn validate_freq_bounds(bounds: FreqBounds, label: &str) -> Result<(), LinvoltError> {
+    if bounds.min_mhz > bounds.max_mhz {
+        return Err(LinvoltError::SafetyViolation(format!(
+            "{label}: min_mhz ({}) exceeds max_mhz ({})",
+            bounds.min_mhz, bounds.max_mhz
+        )));
+    }
+    Ok(())
+}
+
+impl Config {
+    /// Builds the default configuration containing `Default`, `Performance`, `Balanced`, and `Battery` profiles.
+    pub fn default_builtin() -> Self {
+        let mut profiles = BTreeMap::new();
+
+        profiles.insert(
+            "Default".to_string(),
+            Profile {
+                fivr: zero_fivr_map(),
+                tpl: None,
+                thermal: None,
+                hwp: None,
+            },
+        );
+
+        profiles.insert(
+            "Balanced".to_string(),
+            Profile {
+                fivr: zero_fivr_map(),
+                tpl: None,
+                thermal: Some(ThermalConfig {
+                    bd_prochot_enabled: Some(true),
+                    prochot_offset_c: Some(0),
+                    turbo_disabled: Some(false),
+                }),
+                hwp: Some(HwpConfig {
+                    epp: Some("balance_performance".to_string()),
+                    p_core_freq: None,
+                    e_core_freq: None,
+                    global_freq: None,
+                }),
+            },
+        );
+
+        let mut perf_fivr = zero_fivr_map();
+        perf_fivr.insert(VoltagePlane::Core, -50.0);
+        perf_fivr.insert(VoltagePlane::Cache, -40.0);
+        profiles.insert(
+            "Performance".to_string(),
+            Profile {
+                fivr: perf_fivr,
+                tpl: Some(TplConfig {
+                    pl1: Some(PowerLimit {
+                        watts: 75.0,
+                        tau_secs: 28.0,
+                        enabled: true,
+                        clamped: true,
+                    }),
+                    pl2: Some(PowerLimit {
+                        watts: 157.0,
+                        tau_secs: 0.00244,
+                        enabled: true,
+                        clamped: false,
+                    }),
+                    sync_mmio: true,
+                    allow_lock: false,
+                }),
+                thermal: Some(ThermalConfig {
+                    bd_prochot_enabled: Some(true),
+                    prochot_offset_c: Some(0),
+                    turbo_disabled: Some(false),
+                }),
+                hwp: Some(HwpConfig {
+                    epp: Some("performance".to_string()),
+                    p_core_freq: None,
+                    e_core_freq: None,
+                    global_freq: None,
+                }),
+            },
+        );
+
+        profiles.insert(
+            "Battery".to_string(),
+            Profile {
+                fivr: zero_fivr_map(),
+                tpl: Some(TplConfig {
+                    pl1: Some(PowerLimit {
+                        watts: 25.0,
+                        tau_secs: 28.0,
+                        enabled: true,
+                        clamped: true,
+                    }),
+                    pl2: Some(PowerLimit {
+                        watts: 45.0,
+                        tau_secs: 0.00244,
+                        enabled: true,
+                        clamped: true,
+                    }),
+                    sync_mmio: true,
+                    allow_lock: false,
+                }),
+                thermal: Some(ThermalConfig {
+                    bd_prochot_enabled: Some(true),
+                    prochot_offset_c: Some(0),
+                    turbo_disabled: Some(false),
+                }),
+                hwp: Some(HwpConfig {
+                    epp: Some("balance_power".to_string()),
+                    p_core_freq: None,
+                    e_core_freq: None,
+                    global_freq: None,
+                }),
+            },
+        );
+
+        Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            enforce_interval_secs: 5,
+            confirm_timeout_secs: 15,
+            ac_profile: "Balanced".to_string(),
+            battery_profile: "Battery".to_string(),
+            profiles,
+        }
+    }
+
+    /// Validates schema version, profile references, and all hardware safety bounds.
+    pub fn validate(&self) -> Result<(), LinvoltError> {
+        if self.schema_version != CONFIG_SCHEMA_VERSION {
+            return Err(LinvoltError::InvalidConfig(format!(
+                "unsupported schema_version {}; expected {CONFIG_SCHEMA_VERSION}",
+                self.schema_version
+            )));
+        }
+
+        if !self.profiles.contains_key(&self.ac_profile) {
+            return Err(LinvoltError::InvalidConfig(format!(
+                "ac_profile '{}' does not exist in profiles",
+                self.ac_profile
+            )));
+        }
+
+        if !self.profiles.contains_key(&self.battery_profile) {
+            return Err(LinvoltError::InvalidConfig(format!(
+                "battery_profile '{}' does not exist in profiles",
+                self.battery_profile
+            )));
+        }
+
+        for (name, profile) in &self.profiles {
+            for &mv in profile.fivr.values() {
+                let _ = encode_offset_mv(mv)?;
+            }
+
+            if let Some(tpl) = &profile.tpl {
+                if let Some(pl1) = &tpl.pl1 {
+                    validate_power_limit(pl1, &format!("profile '{name}' PL1"))?;
+                }
+                if let Some(pl2) = &tpl.pl2 {
+                    validate_power_limit(pl2, &format!("profile '{name}' PL2"))?;
+                }
+            }
+
+            if let Some(thermal) = &profile.thermal {
+                if let Some(offset) = thermal.prochot_offset_c {
+                    if offset > MAX_PROCHOT_OFFSET_C {
+                        return Err(LinvoltError::SafetyViolation(format!(
+                            "profile '{name}' PROCHOT offset {offset} °C exceeds maximum allowed {MAX_PROCHOT_OFFSET_C} °C"
+                        )));
+                    }
+                }
+            }
+
+            if let Some(hwp) = &profile.hwp {
+                if let Some(epp) = &hwp.epp {
+                    if epp.trim().is_empty() {
+                        return Err(LinvoltError::InvalidConfig(format!(
+                            "profile '{name}' EPP cannot be blank"
+                        )));
+                    }
+                }
+                if let Some(bounds) = hwp.p_core_freq {
+                    validate_freq_bounds(bounds, &format!("profile '{name}' p_core_freq"))?;
+                }
+                if let Some(bounds) = hwp.e_core_freq {
+                    validate_freq_bounds(bounds, &format!("profile '{name}' e_core_freq"))?;
+                }
+                if let Some(bounds) = hwp.global_freq {
+                    validate_freq_bounds(bounds, &format!("profile '{name}' global_freq"))?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl HardwareBaseline {
+    /// Reads the current TPL, thermal, and HWP hardware state without performing any writes.
+    pub fn capture(backend: &dyn HardwareBackend) -> Result<Self, LinvoltError> {
+        Ok(Self {
+            tpl: read_tpl(backend)?,
+            thermal: read_thermal(backend)?,
+            hwp: read_hwp(backend)?,
+        })
+    }
+}
+
+fn baseline_epp(baseline: &HardwareBaseline) -> Option<String> {
+    baseline
+        .hwp
+        .domains
+        .iter()
+        .find_map(|domain| domain.epp.clone())
+}
+
+fn baseline_freq(baseline: &HardwareBaseline, target: CoreDomain) -> Option<FreqBounds> {
+    baseline
+        .hwp
+        .domains
+        .iter()
+        .find(|domain| domain.domain == target)
+        .map(|domain| FreqBounds {
+            min_mhz: domain.scaling_min_mhz,
+            max_mhz: domain.scaling_max_mhz,
+        })
+}
+
+impl Profile {
+    /// Resolves omitted profile fields against `baseline`.
+    pub fn resolve_with_baseline(&self, baseline: &HardwareBaseline) -> ResolvedProfile {
+        let tpl = match &self.tpl {
+            Some(cfg) => TplConfig {
+                pl1: cfg.pl1.clone().or_else(|| Some(baseline.tpl.pl1.clone())),
+                pl2: cfg.pl2.clone().or_else(|| Some(baseline.tpl.pl2.clone())),
+                sync_mmio: cfg.sync_mmio,
+                allow_lock: cfg.allow_lock,
+            },
+            None => TplConfig {
+                pl1: Some(baseline.tpl.pl1.clone()),
+                pl2: Some(baseline.tpl.pl2.clone()),
+                sync_mmio: baseline.tpl.mmio_pl1_w.is_some() || baseline.tpl.mmio_pl2_w.is_some(),
+                allow_lock: false,
+            },
+        };
+
+        let thermal = match &self.thermal {
+            Some(cfg) => ThermalConfig {
+                bd_prochot_enabled: cfg
+                    .bd_prochot_enabled
+                    .or(Some(baseline.thermal.bd_prochot_enabled)),
+                prochot_offset_c: cfg
+                    .prochot_offset_c
+                    .or(Some(baseline.thermal.prochot_offset_c)),
+                turbo_disabled: cfg.turbo_disabled.or(Some(baseline.thermal.turbo_disabled)),
+            },
+            None => ThermalConfig {
+                bd_prochot_enabled: Some(baseline.thermal.bd_prochot_enabled),
+                prochot_offset_c: Some(baseline.thermal.prochot_offset_c),
+                turbo_disabled: Some(baseline.thermal.turbo_disabled),
+            },
+        };
+
+        let hwp = match &self.hwp {
+            Some(cfg) => {
+                let epp = cfg.epp.clone().or_else(|| baseline_epp(baseline));
+                if cfg.global_freq.is_some() {
+                    HwpConfig {
+                        epp,
+                        p_core_freq: cfg.p_core_freq,
+                        e_core_freq: cfg.e_core_freq,
+                        global_freq: cfg.global_freq,
+                    }
+                } else {
+                    HwpConfig {
+                        epp,
+                        p_core_freq: cfg
+                            .p_core_freq
+                            .or_else(|| baseline_freq(baseline, CoreDomain::PCore)),
+                        e_core_freq: cfg
+                            .e_core_freq
+                            .or_else(|| baseline_freq(baseline, CoreDomain::ECore)),
+                        global_freq: if baseline.hwp.is_hybrid {
+                            None
+                        } else {
+                            baseline_freq(baseline, CoreDomain::Unified)
+                        },
+                    }
+                }
+            }
+            None => HwpConfig {
+                epp: baseline_epp(baseline),
+                p_core_freq: baseline_freq(baseline, CoreDomain::PCore),
+                e_core_freq: baseline_freq(baseline, CoreDomain::ECore),
+                global_freq: if baseline.hwp.is_hybrid {
+                    None
+                } else {
+                    baseline_freq(baseline, CoreDomain::Unified)
+                },
+            },
+        };
+
+        ResolvedProfile {
+            fivr: self.fivr.clone(),
+            tpl,
+            thermal,
+            hwp,
+        }
+    }
+}
+
+/// Applies all domains of `resolved` to `backend`, keeping lock bits disabled unless `allow_lock` is `true`.
+pub fn apply_resolved_profile(
+    backend: &dyn HardwareBackend,
+    resolved: &ResolvedProfile,
+    allow_lock: bool,
+) -> Result<ApplyReport, LinvoltError> {
+    let mut fivr = Vec::with_capacity(resolved.fivr.len());
+    for (&plane, &mv) in &resolved.fivr {
+        fivr.push(apply_plane(backend, plane, mv)?);
+    }
+
+    let mut tpl_cfg = resolved.tpl.clone();
+    if allow_lock {
+        tpl_cfg.allow_lock = true;
+    }
+
+    apply_tpl(backend, &tpl_cfg)?;
+    apply_thermal(backend, &resolved.thermal)?;
+    apply_hwp(backend, &resolved.hwp)?;
+
+    let (msr_plans, sysfs_plans) = if backend.access_mode() == AccessMode::DryRun {
+        backend.drain_dry_run_plans()
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    Ok(ApplyReport {
+        fivr,
+        msr_plans,
+        sysfs_plans,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::mock::MockBackend;
+
+    #[test]
+    fn toml_roundtrip_and_baseline_fallback() {
+        let cfg = Config::default_builtin();
+        cfg.validate().unwrap();
+        let s = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: Config = toml::from_str(&s).unwrap();
+        assert_eq!(parsed.schema_version, 1);
+        assert!(parsed.profiles.contains_key("Default"));
+        assert!(parsed.profiles.contains_key("Performance"));
+        assert!(parsed.profiles.contains_key("Balanced"));
+        assert!(parsed.profiles.contains_key("Battery"));
+
+        let mock = MockBackend::new_i5_13450hx(AccessMode::ReadOnly);
+        let baseline = HardwareBaseline::capture(&mock).unwrap();
+        let resolved = parsed.profiles["Default"].resolve_with_baseline(&baseline);
+        assert_eq!(resolved.fivr[&VoltagePlane::Core], 0.0);
+        assert!((resolved.tpl.pl1.unwrap().watts - baseline.tpl.pl1.watts).abs() < 0.01);
+    }
+
+    #[test]
+    fn validate_rejects_positive_fivr_and_missing_referenced_profiles() {
+        let mut bad_fivr = Config::default_builtin();
+        bad_fivr
+            .profiles
+            .get_mut("Default")
+            .unwrap()
+            .fivr
+            .insert(VoltagePlane::Core, 10.0);
+        assert!(matches!(
+            bad_fivr.validate(),
+            Err(LinvoltError::SafetyViolation(_))
+        ));
+
+        let mut missing_ac = Config::default_builtin();
+        missing_ac.ac_profile = "NonExistent".to_string();
+        assert!(matches!(
+            missing_ac.validate(),
+            Err(LinvoltError::InvalidConfig(_))
+        ));
+
+        let mut missing_bat = Config::default_builtin();
+        missing_bat.battery_profile = "NonExistent".to_string();
+        assert!(matches!(
+            missing_bat.validate(),
+            Err(LinvoltError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn apply_resolved_profile_handles_dry_run_and_read_only_and_lock_opt_in() {
+        let cfg = Config::default_builtin();
+        let ro = MockBackend::new_i5_13450hx(AccessMode::ReadOnly);
+        let baseline = HardwareBaseline::capture(&ro).unwrap();
+        let perf = cfg.profiles["Performance"].resolve_with_baseline(&baseline);
+
+        assert!(matches!(
+            apply_resolved_profile(&ro, &perf, false),
+            Err(LinvoltError::ReadOnlyMode)
+        ));
+
+        let dry = MockBackend::new_i5_13450hx(AccessMode::DryRun);
+        let report = apply_resolved_profile(&dry, &perf, false).unwrap();
+        assert!(report.msr_plans.iter().any(|p| p.register == 0x150));
+        assert!(report.msr_plans.iter().any(|p| p.register == 0x610));
+        assert!(!report.sysfs_plans.is_empty());
+
+        let rw = MockBackend::new_i5_13450hx(AccessMode::ReadWrite);
+        let _ = apply_resolved_profile(&rw, &perf, false).unwrap();
+        let msr_610 = rw.read_msr(0, crate::tpl::MSR_PKG_POWER_LIMIT).unwrap();
+        assert_eq!(msr_610 & (1 << 63), 0);
+
+        let _ = apply_resolved_profile(&rw, &perf, true).unwrap();
+        let msr_610_locked = rw.read_msr(0, crate::tpl::MSR_PKG_POWER_LIMIT).unwrap();
+        assert_ne!(msr_610_locked & (1 << 63), 0);
+    }
+
+    #[test]
+    fn partial_profile_preserves_global_freq_and_falls_back_missing_tpl_half() {
+        let mock = MockBackend::new_i5_13450hx(AccessMode::DryRun);
+        let baseline = HardwareBaseline::capture(&mock).unwrap();
+
+        let partial = Profile {
+            fivr: BTreeMap::new(),
+            tpl: Some(TplConfig {
+                pl1: Some(PowerLimit {
+                    watts: 45.0,
+                    tau_secs: 28.0,
+                    enabled: true,
+                    clamped: true,
+                }),
+                pl2: None,
+                sync_mmio: true,
+                allow_lock: false,
+            }),
+            thermal: None,
+            hwp: Some(HwpConfig {
+                epp: None,
+                p_core_freq: None,
+                e_core_freq: None,
+                global_freq: Some(FreqBounds {
+                    min_mhz: 800,
+                    max_mhz: 3200,
+                }),
+            }),
+        };
+
+        let resolved = partial.resolve_with_baseline(&baseline);
+        assert!((resolved.tpl.pl1.as_ref().unwrap().watts - 45.0).abs() < 0.01);
+        assert!((resolved.tpl.pl2.as_ref().unwrap().watts - baseline.tpl.pl2.watts).abs() < 0.01);
+        assert!(resolved.hwp.p_core_freq.is_none());
+        assert!(resolved.hwp.e_core_freq.is_none());
+        assert_eq!(
+            resolved.hwp.global_freq,
+            Some(FreqBounds {
+                min_mhz: 800,
+                max_mhz: 3200,
+            })
+        );
+    }
+}

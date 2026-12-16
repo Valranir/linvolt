@@ -1,0 +1,347 @@
+//! Deterministic CPU benchmark engine (TS Bench) with dual-pass error checking.
+
+use std::hint::black_box;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+const CHUNK_ITERS: u64 = 4096;
+
+/// Benchmark duration preset controlling per-thread compute iterations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BenchPreset {
+    /// Quick stability check (`8_000_000` steps per thread).
+    Quick,
+    /// Standard stability check (`64_000_000` steps per thread).
+    Standard,
+    /// Extended stability check (`256_000_000` steps per thread).
+    Extended,
+    /// Custom step count per thread (primarily for fast unit tests).
+    Custom(u64),
+}
+
+impl BenchPreset {
+    /// Returns the number of deterministic compute steps per worker thread.
+    pub fn iterations(self) -> u64 {
+        match self {
+            Self::Quick => 8_000_000,
+            Self::Standard => 64_000_000,
+            Self::Extended => 256_000_000,
+            Self::Custom(iters) => iters,
+        }
+    }
+}
+
+/// Configuration for [`run_benchmark`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchConfig {
+    pub threads: usize,
+    pub preset: BenchPreset,
+}
+
+/// Result returned by [`run_benchmark`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchResult {
+    pub threads: usize,
+    pub elapsed_secs: f64,
+    pub checksum: u64,
+    pub errors: u64,
+    pub cancelled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct WorkerState {
+    hash: u64,
+    acc: f64,
+}
+
+impl WorkerState {
+    fn from_thread_idx(thread_idx: usize) -> Self {
+        let seed = (thread_idx as u64)
+            .wrapping_add(1)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        Self {
+            hash: seed ^ 0xCBF2_9CE4_8422_2325,
+            acc: ((thread_idx % 17) as f64) * 0.25 + 1.0,
+        }
+    }
+
+    fn finalize_checksum(self) -> u64 {
+        self.hash ^ self.acc.to_bits()
+    }
+}
+
+#[derive(Debug)]
+struct WorkerOutcome {
+    checksum: u64,
+    errors: u64,
+    cancelled: bool,
+}
+
+#[inline(never)]
+fn run_chunk(
+    thread_idx: usize,
+    start_step: u64,
+    end_step: u64,
+    mut state: WorkerState,
+) -> WorkerState {
+    const FNV_PRIME: u64 = 0x0100_0000_01B3;
+    let thread_salt =
+        (thread_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xBF58_476D_1CE4_E5B9;
+
+    for step in start_step..end_step {
+        let mixed = step.wrapping_add(thread_salt);
+        state.hash ^= mixed;
+        state.hash = state.hash.wrapping_mul(FNV_PRIME);
+        state.hash = state.hash.rotate_left(13) ^ (state.hash >> 17);
+
+        let lane = ((state.hash & 0xFFFF) as f64) * 0.000_976_562_5 + 0.5;
+        state.acc = (state.acc * 0.999_999_046_325_683_6) + lane * 0.000_122_070_312_5;
+        if state.acc > 1024.0 {
+            state.acc -= 1024.0;
+        }
+        state.hash ^= state.acc.to_bits();
+    }
+
+    state
+}
+
+fn run_worker(
+    thread_idx: usize,
+    total_iters: u64,
+    total_work: f64,
+    cancel: &AtomicBool,
+    completed_total: &AtomicU64,
+    max_progress_bits: &AtomicU32,
+    on_progress: &(dyn Fn(f32) + Send + Sync),
+) -> WorkerOutcome {
+    let mut state_a = WorkerState::from_thread_idx(thread_idx);
+    let mut state_b = state_a;
+    let mut errors = 0u64;
+    let mut cancelled = false;
+    let mut step = 0u64;
+
+    while step < total_iters {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+
+        let end_step = (step + CHUNK_ITERS).min(total_iters);
+        state_a = run_chunk(thread_idx, step, end_step, state_a);
+        state_b = run_chunk(thread_idx, step, end_step, black_box(state_b));
+
+        if state_a != state_b {
+            errors = errors.saturating_add(1);
+            // Resync from primary state after recording silent corruption so subsequent chunks keep testing.
+            state_b = state_a;
+        }
+
+        let chunk_len = end_step - step;
+        let done = completed_total.fetch_add(chunk_len, Ordering::Relaxed) + chunk_len;
+        let progress = ((done as f64) / total_work).clamp(0.0, 1.0) as f32;
+        let bits = progress.to_bits();
+        let prev = max_progress_bits.fetch_max(bits, Ordering::Relaxed);
+        if bits > prev {
+            on_progress(progress);
+        }
+
+        step = end_step;
+    }
+
+    WorkerOutcome {
+        checksum: state_a.finalize_checksum(),
+        errors,
+        cancelled,
+    }
+}
+
+/// Runs a deterministic multi-threaded CPU benchmark with dual-pass silent-corruption detection.
+pub fn run_benchmark(
+    cfg: BenchConfig,
+    cancel: Arc<AtomicBool>,
+    on_progress: impl Fn(f32) + Send + Sync + 'static,
+) -> BenchResult {
+    let threads = cfg.threads.max(1);
+    let total_iters = cfg.preset.iterations();
+    let start_time = Instant::now();
+
+    if total_iters == 0 {
+        let cancelled = cancel.load(Ordering::Relaxed);
+        if !cancelled {
+            on_progress(1.0);
+        }
+        return BenchResult {
+            threads,
+            elapsed_secs: start_time.elapsed().as_secs_f64(),
+            checksum: 0,
+            errors: 0,
+            cancelled,
+        };
+    }
+
+    let total_work = (threads as f64) * (total_iters as f64);
+    let completed_total = AtomicU64::new(0);
+    let max_progress_bits = AtomicU32::new(0.0f32.to_bits());
+
+    let outcomes = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for thread_idx in 0..threads {
+            let cancel_ref = cancel.as_ref();
+            let completed_ref = &completed_total;
+            let progress_bits_ref = &max_progress_bits;
+            let on_progress_ref = &on_progress;
+            handles.push(scope.spawn(move || {
+                run_worker(
+                    thread_idx,
+                    total_iters,
+                    total_work,
+                    cancel_ref,
+                    completed_ref,
+                    progress_bits_ref,
+                    on_progress_ref,
+                )
+            }));
+        }
+
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("benchmark worker thread panicked"))
+            .collect::<Vec<_>>()
+    });
+
+    let mut combined_checksum: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut total_errors = 0u64;
+    let mut any_cancelled = false;
+
+    for (idx, outcome) in outcomes.into_iter().enumerate() {
+        combined_checksum = combined_checksum.wrapping_mul(0x0100_0000_01B3)
+            ^ outcome.checksum.rotate_left(((idx as u32) * 7) % 64);
+        total_errors = total_errors.saturating_add(outcome.errors);
+        any_cancelled |= outcome.cancelled;
+    }
+
+    if !any_cancelled && max_progress_bits.load(Ordering::Relaxed) < 1.0f32.to_bits() {
+        on_progress(1.0);
+    }
+
+    BenchResult {
+        threads,
+        elapsed_secs: start_time.elapsed().as_secs_f64(),
+        checksum: combined_checksum,
+        errors: total_errors,
+        cancelled: any_cancelled,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn benchmark_is_deterministic_with_zero_errors_and_supports_cancel() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let r1 = run_benchmark(
+            BenchConfig {
+                threads: 2,
+                preset: BenchPreset::Custom(50_000),
+            },
+            cancel.clone(),
+            |_| {},
+        );
+        let r2 = run_benchmark(
+            BenchConfig {
+                threads: 2,
+                preset: BenchPreset::Custom(50_000),
+            },
+            cancel,
+            |_| {},
+        );
+        assert_eq!(r1.errors, 0);
+        assert_eq!(r1.checksum, r2.checksum);
+        assert!(!r1.cancelled);
+        assert!(r1.elapsed_secs > 0.0);
+
+        let pre_cancelled = Arc::new(AtomicBool::new(true));
+        let r3 = run_benchmark(
+            BenchConfig {
+                threads: 2,
+                preset: BenchPreset::Custom(50_000),
+            },
+            pre_cancelled,
+            |_| {},
+        );
+        assert!(r3.cancelled);
+    }
+
+    #[test]
+    fn benchmark_clamps_zero_threads_and_reports_monotonic_progress() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress_values = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let recorded = progress_values.clone();
+
+        let res = run_benchmark(
+            BenchConfig {
+                threads: 0,
+                preset: BenchPreset::Custom(20_000),
+            },
+            cancel,
+            move |p| {
+                recorded.lock().expect("progress mutex").push(p);
+            },
+        );
+
+        assert_eq!(res.threads, 1);
+        assert_eq!(res.errors, 0);
+        assert!(!res.cancelled);
+
+        let values = progress_values.lock().expect("progress mutex");
+        assert!(!values.is_empty());
+        assert!(values.iter().all(|&p| (0.0..=1.0).contains(&p)));
+        assert!(values.windows(2).all(|w| w[0] <= w[1]));
+        assert!((values.last().copied().unwrap_or(0.0) - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn preset_iteration_counts_match_spec() {
+        assert_eq!(BenchPreset::Quick.iterations(), 8_000_000);
+        assert_eq!(BenchPreset::Standard.iterations(), 64_000_000);
+        assert_eq!(BenchPreset::Extended.iterations(), 256_000_000);
+        assert_eq!(BenchPreset::Custom(123).iterations(), 123);
+    }
+
+    #[test]
+    fn benchmark_supports_mid_run_cancel_and_zero_iterations() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_cb = cancel.clone();
+        let mid_res = run_benchmark(
+            BenchConfig {
+                threads: 2,
+                preset: BenchPreset::Custom(500_000),
+            },
+            cancel,
+            move |p| {
+                if p > 0.0 {
+                    cancel_cb.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        assert!(mid_res.cancelled);
+        assert_eq!(mid_res.errors, 0);
+
+        let zero_res = run_benchmark(
+            BenchConfig {
+                threads: 2,
+                preset: BenchPreset::Custom(0),
+            },
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        );
+        assert!(!zero_res.cancelled);
+        assert_eq!(zero_res.errors, 0);
+        assert_eq!(zero_res.checksum, 0);
+    }
+}
