@@ -12,7 +12,8 @@ use crate::thermal::{
     apply_thermal, read_thermal, ThermalConfig, ThermalState, MAX_PROCHOT_OFFSET_C,
 };
 use crate::tpl::{
-    apply_tpl, read_tpl, PowerLimit, TplConfig, TplState, MAX_POWER_WATTS, MIN_POWER_WATTS,
+    apply_msr_610_rmw, apply_tpl, read_tpl, PowerLimit, RaplUnits, TplConfig, TplState,
+    MAX_POWER_WATTS, MIN_POWER_WATTS, MSR_PKG_POWER_LIMIT, MSR_RAPL_POWER_UNIT,
 };
 
 /// Current configuration schema version.
@@ -90,6 +91,54 @@ fn validate_freq_bounds(bounds: FreqBounds, label: &str) -> Result<(), LinvoltEr
             "{label}: min_mhz ({}) exceeds max_mhz ({})",
             bounds.min_mhz, bounds.max_mhz
         )));
+    }
+    Ok(())
+}
+
+fn validate_fivr_map(fivr: &BTreeMap<VoltagePlane, f64>) -> Result<(), LinvoltError> {
+    for &mv in fivr.values() {
+        let _ = encode_offset_mv(mv)?;
+    }
+    Ok(())
+}
+
+fn validate_tpl_config(tpl: &TplConfig, context: &str) -> Result<(), LinvoltError> {
+    if let Some(pl1) = &tpl.pl1 {
+        validate_power_limit(pl1, &format!("{context} PL1"))?;
+    }
+    if let Some(pl2) = &tpl.pl2 {
+        validate_power_limit(pl2, &format!("{context} PL2"))?;
+    }
+    Ok(())
+}
+
+fn validate_thermal_config(thermal: &ThermalConfig, context: &str) -> Result<(), LinvoltError> {
+    if let Some(offset) = thermal.prochot_offset_c {
+        if offset > MAX_PROCHOT_OFFSET_C {
+            return Err(LinvoltError::SafetyViolation(format!(
+                "{context} PROCHOT offset {offset} °C exceeds maximum allowed {MAX_PROCHOT_OFFSET_C} °C"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_hwp_config(hwp: &HwpConfig, context: &str) -> Result<(), LinvoltError> {
+    if let Some(epp) = &hwp.epp {
+        if epp.trim().is_empty() {
+            return Err(LinvoltError::InvalidConfig(format!(
+                "{context} EPP cannot be blank"
+            )));
+        }
+    }
+    if let Some(bounds) = hwp.p_core_freq {
+        validate_freq_bounds(bounds, &format!("{context} p_core_freq"))?;
+    }
+    if let Some(bounds) = hwp.e_core_freq {
+        validate_freq_bounds(bounds, &format!("{context} e_core_freq"))?;
+    }
+    if let Some(bounds) = hwp.global_freq {
+        validate_freq_bounds(bounds, &format!("{context} global_freq"))?;
     }
     Ok(())
 }
@@ -233,46 +282,16 @@ impl Config {
         }
 
         for (name, profile) in &self.profiles {
-            for &mv in profile.fivr.values() {
-                let _ = encode_offset_mv(mv)?;
-            }
-
+            let context = format!("profile '{name}'");
+            validate_fivr_map(&profile.fivr)?;
             if let Some(tpl) = &profile.tpl {
-                if let Some(pl1) = &tpl.pl1 {
-                    validate_power_limit(pl1, &format!("profile '{name}' PL1"))?;
-                }
-                if let Some(pl2) = &tpl.pl2 {
-                    validate_power_limit(pl2, &format!("profile '{name}' PL2"))?;
-                }
+                validate_tpl_config(tpl, &context)?;
             }
-
             if let Some(thermal) = &profile.thermal {
-                if let Some(offset) = thermal.prochot_offset_c {
-                    if offset > MAX_PROCHOT_OFFSET_C {
-                        return Err(LinvoltError::SafetyViolation(format!(
-                            "profile '{name}' PROCHOT offset {offset} °C exceeds maximum allowed {MAX_PROCHOT_OFFSET_C} °C"
-                        )));
-                    }
-                }
+                validate_thermal_config(thermal, &context)?;
             }
-
             if let Some(hwp) = &profile.hwp {
-                if let Some(epp) = &hwp.epp {
-                    if epp.trim().is_empty() {
-                        return Err(LinvoltError::InvalidConfig(format!(
-                            "profile '{name}' EPP cannot be blank"
-                        )));
-                    }
-                }
-                if let Some(bounds) = hwp.p_core_freq {
-                    validate_freq_bounds(bounds, &format!("profile '{name}' p_core_freq"))?;
-                }
-                if let Some(bounds) = hwp.e_core_freq {
-                    validate_freq_bounds(bounds, &format!("profile '{name}' e_core_freq"))?;
-                }
-                if let Some(bounds) = hwp.global_freq {
-                    validate_freq_bounds(bounds, &format!("profile '{name}' global_freq"))?;
-                }
+                validate_hwp_config(hwp, &context)?;
             }
         }
 
@@ -394,20 +413,53 @@ impl Profile {
     }
 }
 
+fn prevalidate_resolved_profile(
+    backend: &dyn HardwareBackend,
+    resolved: &ResolvedProfile,
+    tpl_cfg: &TplConfig,
+) -> Result<(), LinvoltError> {
+    validate_fivr_map(&resolved.fivr)?;
+    validate_tpl_config(tpl_cfg, "resolved profile")?;
+    validate_thermal_config(&resolved.thermal, "resolved profile")?;
+    validate_hwp_config(&resolved.hwp, "resolved profile")?;
+
+    let msr_606 = backend.read_msr(0, MSR_RAPL_POWER_UNIT)?;
+    let msr_610 = backend.read_msr(0, MSR_PKG_POWER_LIMIT)?;
+    let units = RaplUnits::decode(msr_606);
+    let _ = apply_msr_610_rmw(msr_610, &units, tpl_cfg)?;
+
+    if let Some(epp) = resolved.hwp.epp.as_deref().map(str::trim) {
+        let state = read_hwp(backend)?;
+        for domain in &state.domains {
+            if !domain.available_epp.is_empty()
+                && !domain.available_epp.iter().any(|avail| avail == epp)
+                && epp.parse::<u8>().is_err()
+            {
+                return Err(LinvoltError::InvalidConfig(format!(
+                    "EPP '{epp}' is not supported by {:?} domain (available: {:?}, or numeric 0..=255)",
+                    domain.domain, domain.available_epp
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Applies all domains of `resolved` to `backend`, keeping lock bits disabled unless `allow_lock` is `true`.
 pub fn apply_resolved_profile(
     backend: &dyn HardwareBackend,
     resolved: &ResolvedProfile,
     allow_lock: bool,
 ) -> Result<ApplyReport, LinvoltError> {
+    let mut tpl_cfg = resolved.tpl.clone();
+    tpl_cfg.allow_lock = allow_lock;
+
+    prevalidate_resolved_profile(backend, resolved, &tpl_cfg)?;
+
     let mut fivr = Vec::with_capacity(resolved.fivr.len());
     for (&plane, &mv) in &resolved.fivr {
         fivr.push(apply_plane(backend, plane, mv)?);
-    }
-
-    let mut tpl_cfg = resolved.tpl.clone();
-    if allow_lock {
-        tpl_cfg.allow_lock = true;
     }
 
     apply_tpl(backend, &tpl_cfg)?;
@@ -549,6 +601,67 @@ mod tests {
                 min_mhz: 800,
                 max_mhz: 3200,
             })
+        );
+    }
+
+    #[test]
+    fn allow_lock_false_overrides_toml_tpl_allow_lock_true() {
+        let rw = MockBackend::new_i5_13450hx(AccessMode::ReadWrite);
+        let baseline = HardwareBaseline::capture(&rw).unwrap();
+        let mut resolved =
+            Config::default_builtin().profiles["Performance"].resolve_with_baseline(&baseline);
+        resolved.tpl.allow_lock = true;
+
+        let _ = apply_resolved_profile(&rw, &resolved, false).unwrap();
+        let msr_610 = rw.read_msr(0, MSR_PKG_POWER_LIMIT).unwrap();
+        assert_eq!(msr_610 & (1 << 63), 0);
+    }
+
+    #[test]
+    fn apply_resolved_profile_prevalidates_all_domains_before_any_hardware_write() {
+        let rw = MockBackend::new_i5_13450hx(AccessMode::ReadWrite);
+        let baseline = HardwareBaseline::capture(&rw).unwrap();
+
+        let mut bad_thermal =
+            Config::default_builtin().profiles["Performance"].resolve_with_baseline(&baseline);
+        bad_thermal.thermal.prochot_offset_c = Some(100);
+        assert!(matches!(
+            apply_resolved_profile(&rw, &bad_thermal, false),
+            Err(LinvoltError::SafetyViolation(_))
+        ));
+        assert_eq!(
+            crate::fivr::read_plane(&rw, VoltagePlane::Core)
+                .unwrap()
+                .offset_mv,
+            0.0
+        );
+
+        let mut bad_fivr =
+            Config::default_builtin().profiles["Performance"].resolve_with_baseline(&baseline);
+        bad_fivr.fivr.insert(VoltagePlane::Uncore, 10.0);
+        assert!(matches!(
+            apply_resolved_profile(&rw, &bad_fivr, false),
+            Err(LinvoltError::SafetyViolation(_))
+        ));
+        assert_eq!(
+            crate::fivr::read_plane(&rw, VoltagePlane::Core)
+                .unwrap()
+                .offset_mv,
+            0.0
+        );
+
+        let mut bad_epp =
+            Config::default_builtin().profiles["Performance"].resolve_with_baseline(&baseline);
+        bad_epp.hwp.epp = Some("invalid_epp_value".to_string());
+        assert!(matches!(
+            apply_resolved_profile(&rw, &bad_epp, false),
+            Err(LinvoltError::InvalidConfig(_))
+        ));
+        assert_eq!(
+            crate::fivr::read_plane(&rw, VoltagePlane::Core)
+                .unwrap()
+                .offset_mv,
+            0.0
         );
     }
 }

@@ -1,8 +1,8 @@
 //! Deterministic CPU benchmark engine (TS Bench) with dual-pass error checking.
 
 use std::hint::black_box;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -108,13 +108,25 @@ fn run_chunk(
     state
 }
 
+fn report_progress(
+    progress_guard: &Mutex<f32>,
+    progress: f32,
+    on_progress: &(dyn Fn(f32) + Send + Sync),
+) {
+    let mut max_progress = progress_guard.lock().expect("progress mutex poisoned");
+    if progress > *max_progress {
+        *max_progress = progress;
+        on_progress(progress);
+    }
+}
+
 fn run_worker(
     thread_idx: usize,
     total_iters: u64,
     total_work: f64,
     cancel: &AtomicBool,
     completed_total: &AtomicU64,
-    max_progress_bits: &AtomicU32,
+    progress_guard: &Mutex<f32>,
     on_progress: &(dyn Fn(f32) + Send + Sync),
 ) -> WorkerOutcome {
     let mut state_a = WorkerState::from_thread_idx(thread_idx);
@@ -142,11 +154,7 @@ fn run_worker(
         let chunk_len = end_step - step;
         let done = completed_total.fetch_add(chunk_len, Ordering::Relaxed) + chunk_len;
         let progress = ((done as f64) / total_work).clamp(0.0, 1.0) as f32;
-        let bits = progress.to_bits();
-        let prev = max_progress_bits.fetch_max(bits, Ordering::Relaxed);
-        if bits > prev {
-            on_progress(progress);
-        }
+        report_progress(progress_guard, progress, on_progress);
 
         step = end_step;
     }
@@ -184,14 +192,14 @@ pub fn run_benchmark(
 
     let total_work = (threads as f64) * (total_iters as f64);
     let completed_total = AtomicU64::new(0);
-    let max_progress_bits = AtomicU32::new(0.0f32.to_bits());
+    let progress_guard = Mutex::new(0.0f32);
 
     let outcomes = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(threads);
         for thread_idx in 0..threads {
             let cancel_ref = cancel.as_ref();
             let completed_ref = &completed_total;
-            let progress_bits_ref = &max_progress_bits;
+            let progress_guard_ref = &progress_guard;
             let on_progress_ref = &on_progress;
             handles.push(scope.spawn(move || {
                 run_worker(
@@ -200,7 +208,7 @@ pub fn run_benchmark(
                     total_work,
                     cancel_ref,
                     completed_ref,
-                    progress_bits_ref,
+                    progress_guard_ref,
                     on_progress_ref,
                 )
             }));
@@ -223,8 +231,8 @@ pub fn run_benchmark(
         any_cancelled |= outcome.cancelled;
     }
 
-    if !any_cancelled && max_progress_bits.load(Ordering::Relaxed) < 1.0f32.to_bits() {
-        on_progress(1.0);
+    if !any_cancelled {
+        report_progress(&progress_guard, 1.0, &on_progress);
     }
 
     BenchResult {
@@ -239,7 +247,6 @@ pub fn run_benchmark(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
     #[test]
     fn benchmark_is_deterministic_with_zero_errors_and_supports_cancel() {
@@ -343,5 +350,33 @@ mod tests {
         assert!(!zero_res.cancelled);
         assert_eq!(zero_res.errors, 0);
         assert_eq!(zero_res.checksum, 0);
+    }
+
+    #[test]
+    fn multithreaded_progress_is_strictly_monotonic() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress_values = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let recorded = progress_values.clone();
+
+        let res = run_benchmark(
+            BenchConfig {
+                threads: 4,
+                preset: BenchPreset::Custom(40_000),
+            },
+            cancel,
+            move |p| {
+                recorded.lock().expect("progress mutex").push(p);
+            },
+        );
+
+        assert_eq!(res.threads, 4);
+        assert_eq!(res.errors, 0);
+        assert!(!res.cancelled);
+
+        let values = progress_values.lock().expect("progress mutex");
+        assert!(values.len() >= 2);
+        assert!(values.iter().all(|&p| (0.0..=1.0).contains(&p)));
+        assert!(values.windows(2).all(|w| w[0] < w[1]));
+        assert!((values.last().copied().unwrap_or(0.0) - 1.0).abs() < f32::EPSILON);
     }
 }
