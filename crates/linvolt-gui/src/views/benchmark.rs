@@ -1,6 +1,7 @@
 //! TS-Bench deterministic CPU benchmark view with live progress and peak telemetry tracking.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -13,7 +14,11 @@ use libadwaita::prelude::*;
 use linvolt_core::bench::{run_benchmark, BenchConfig, BenchPreset, BenchResult};
 use linvolt_core::telemetry::TelemetrySnapshot;
 
-const WORKLOAD_LABELS: [&str; 3] = ["Quick (32M)", "Standard (256M)", "Extended (960M)"];
+const WORKLOAD_LABELS: [&str; 3] = [
+    "Quick (2.5B · ~5s)",
+    "Standard (10B · ~20s)",
+    "Extended (30B · ~60s)",
+];
 const POLL_INTERVAL_MS: u64 = 80;
 
 enum BenchMsg {
@@ -21,7 +26,7 @@ enum BenchMsg {
     Finished(BenchResult),
 }
 
-/// Tracks active benchmark execution, peak telemetry, observed throttling, and previous run timing.
+/// Tracks active benchmark execution, peak telemetry, observed throttling, previous timing, and best timing per config.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BenchRunTracker {
     pub running: bool,
@@ -29,6 +34,7 @@ pub struct BenchRunTracker {
     pub peak_temp_c: Option<f64>,
     pub observed_limits: Vec<&'static str>,
     pub last_elapsed_secs: Option<f64>,
+    pub best_elapsed_by_config: HashMap<(BenchPreset, usize), f64>,
 }
 
 impl BenchRunTracker {
@@ -61,6 +67,38 @@ impl BenchRunTracker {
             self.last_elapsed_secs = Some(elapsed_secs);
         }
         delta
+    }
+
+    /// Returns the recorded fastest valid completion time for `(preset, threads)`, if any.
+    pub fn best_elapsed_for(&self, preset: BenchPreset, threads: usize) -> Option<f64> {
+        self.best_elapsed_by_config.get(&(preset, threads)).copied()
+    }
+
+    /// Finalizes a benchmark run for `(preset, threads)`, updating best time only when valid (`!cancelled`, `errors == 0`).
+    ///
+    /// Returns `(delta_text, is_new_best)`.
+    pub fn finish_run_for(
+        &mut self,
+        preset: BenchPreset,
+        threads: usize,
+        elapsed_secs: f64,
+        errors: u64,
+        cancelled: bool,
+    ) -> (String, bool) {
+        let delta = self.finish_run(elapsed_secs, cancelled);
+        if cancelled || errors != 0 || !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
+            return (delta, false);
+        }
+
+        let key = (preset, threads);
+        let is_new_best = match self.best_elapsed_by_config.get(&key) {
+            Some(&prev_best) => elapsed_secs < prev_best,
+            None => true,
+        };
+        if is_new_best {
+            self.best_elapsed_by_config.insert(key, elapsed_secs);
+        }
+        (delta, is_new_best)
     }
 
     /// Marks an aborted run as idle without altering `last_elapsed_secs`.
@@ -137,12 +175,14 @@ pub struct BenchmarkView {
     root: gtk4::ScrolledWindow,
     tracker: Rc<RefCell<BenchRunTracker>>,
     cancel_flag: Rc<RefCell<Option<Arc<AtomicBool>>>>,
+    active_run_config: Rc<RefCell<Option<(BenchPreset, usize)>>>,
     threads_row: adw::SpinRow,
     workload_row: adw::ComboRow,
     execution_row: adw::ActionRow,
     start_stop_btn: gtk4::Button,
     progress_bar: gtk4::ProgressBar,
     elapsed_label: gtk4::Label,
+    best_elapsed_label: gtk4::Label,
     errors_badge: gtk4::Label,
     delta_label: gtk4::Label,
     checksum_label: gtk4::Label,
@@ -162,6 +202,7 @@ impl BenchmarkView {
     pub fn new() -> Self {
         let tracker = Rc::new(RefCell::new(BenchRunTracker::new()));
         let cancel_flag = Rc::new(RefCell::new(None));
+        let active_run_config = Rc::new(RefCell::new(None));
 
         let max_threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -261,17 +302,20 @@ impl BenchmarkView {
         let results_flow = gtk4::FlowBox::builder()
             .homogeneous(true)
             .min_children_per_line(1)
-            .max_children_per_line(3)
+            .max_children_per_line(4)
             .column_spacing(12)
             .row_spacing(12)
             .selection_mode(gtk4::SelectionMode::None)
             .build();
 
         let (elapsed_box, elapsed_label) = build_stat_cell("Elapsed Time", "-- s", &["title-1"]);
+        let (best_box, best_elapsed_label) =
+            build_stat_cell("Best Time", "-- s", &["title-1", "metric-healthy"]);
         let (delta_box, delta_label) = build_stat_cell("Previous Run Delta", "-- (first run)", &[]);
         let (checksum_box, checksum_label) = build_stat_cell("Checksum", "--", &["dim-label"]);
 
         results_flow.insert(&elapsed_box, -1);
+        results_flow.insert(&best_box, -1);
         results_flow.insert(&delta_box, -1);
         results_flow.insert(&checksum_box, -1);
 
@@ -343,12 +387,14 @@ impl BenchmarkView {
             root,
             tracker,
             cancel_flag,
+            active_run_config,
             threads_row,
             workload_row,
             execution_row,
             start_stop_btn,
             progress_bar,
             elapsed_label,
+            best_elapsed_label,
             errors_badge,
             delta_label,
             checksum_label,
@@ -357,6 +403,7 @@ impl BenchmarkView {
             throttling_label,
         };
         view.connect_signals();
+        view.refresh_best_label();
         view
     }
 
@@ -374,6 +421,16 @@ impl BenchmarkView {
                 view.start_benchmark();
             }
         });
+
+        let view_workload = self.clone();
+        self.workload_row.connect_selected_notify(move |_| {
+            view_workload.refresh_best_label();
+        });
+
+        let view_threads = self.clone();
+        self.threads_row.connect_value_notify(move |_| {
+            view_threads.refresh_best_label();
+        });
     }
 
     fn start_benchmark(&self) {
@@ -383,6 +440,7 @@ impl BenchmarkView {
 
         let cancel = Arc::new(AtomicBool::new(false));
         *self.cancel_flag.borrow_mut() = Some(Arc::clone(&cancel));
+        *self.active_run_config.borrow_mut() = Some((preset, threads));
         self.tracker.borrow_mut().begin_run();
 
         // Update UI to running state
@@ -460,10 +518,18 @@ impl BenchmarkView {
     }
 
     fn apply_finished_result(&self, res: &BenchResult) {
-        let delta_text = self
-            .tracker
+        let (preset, threads) = self
+            .active_run_config
             .borrow_mut()
-            .finish_run(res.elapsed_secs, res.cancelled);
+            .take()
+            .unwrap_or_else(|| (preset_from_index(self.workload_row.selected()), res.threads));
+        let (delta_text, _is_new_best) = self.tracker.borrow_mut().finish_run_for(
+            preset,
+            threads,
+            res.elapsed_secs,
+            res.errors,
+            res.cancelled,
+        );
         *self.cancel_flag.borrow_mut() = None;
 
         if !res.cancelled {
@@ -473,6 +539,7 @@ impl BenchmarkView {
         self.elapsed_label
             .set_text(&format!("{:.2} s", res.elapsed_secs));
         self.delta_label.set_text(&delta_text);
+        self.refresh_best_label();
         self.checksum_label
             .set_text(&format!("0x{:016X}", res.checksum));
         set_errors_badge(&self.errors_badge, res.errors);
@@ -491,9 +558,20 @@ impl BenchmarkView {
     fn handle_worker_disconnected(&self) {
         self.tracker.borrow_mut().abort_run();
         *self.cancel_flag.borrow_mut() = None;
+        *self.active_run_config.borrow_mut() = None;
         self.execution_row
             .set_subtitle("Benchmark worker terminated unexpectedly");
         self.restore_idle_controls();
+    }
+
+    fn refresh_best_label(&self) {
+        let preset = preset_from_index(self.workload_row.selected());
+        let threads = (self.threads_row.value().round() as usize).max(1);
+        let text = match self.tracker.borrow().best_elapsed_for(preset, threads) {
+            Some(best) if best.is_finite() => format!("{best:.2} s"),
+            _ => "-- s".to_string(),
+        };
+        self.best_elapsed_label.set_text(&text);
     }
 
     fn restore_idle_controls(&self) {
@@ -722,5 +800,61 @@ mod tests {
         tracker.abort_run();
         assert!(!tracker.running);
         assert_eq!(tracker.last_elapsed_secs, Some(6.0));
+    }
+
+    #[test]
+    fn finish_run_for_tracks_fastest_valid_time_per_preset_and_threads() {
+        let mut tracker = BenchRunTracker::new();
+        assert_eq!(tracker.best_elapsed_for(BenchPreset::Quick, 16), None);
+
+        // First valid run sets best time
+        tracker.begin_run();
+        let (delta1, is_best1) = tracker.finish_run_for(BenchPreset::Quick, 16, 5.20, 0, false);
+        assert_eq!(delta1, "-- (first run)");
+        assert!(is_best1);
+        assert_eq!(tracker.best_elapsed_for(BenchPreset::Quick, 16), Some(5.20));
+
+        // Faster valid run updates best time
+        tracker.begin_run();
+        let (_delta2, is_best2) = tracker.finish_run_for(BenchPreset::Quick, 16, 4.80, 0, false);
+        assert!(is_best2);
+        assert_eq!(tracker.best_elapsed_for(BenchPreset::Quick, 16), Some(4.80));
+
+        // Slower valid run keeps previous best time
+        tracker.begin_run();
+        let (_delta3, is_best3) = tracker.finish_run_for(BenchPreset::Quick, 16, 5.10, 0, false);
+        assert!(!is_best3);
+        assert_eq!(tracker.best_elapsed_for(BenchPreset::Quick, 16), Some(4.80));
+
+        // Cancelled or errored runs must not overwrite best time
+        tracker.begin_run();
+        let (_delta_cancel, is_best_cancel) =
+            tracker.finish_run_for(BenchPreset::Quick, 16, 1.00, 0, true);
+        assert!(!is_best_cancel);
+        assert_eq!(tracker.best_elapsed_for(BenchPreset::Quick, 16), Some(4.80));
+
+        tracker.begin_run();
+        let (_delta_err, is_best_err) =
+            tracker.finish_run_for(BenchPreset::Quick, 16, 2.00, 1, false);
+        assert!(!is_best_err);
+        assert_eq!(tracker.best_elapsed_for(BenchPreset::Quick, 16), Some(4.80));
+
+        // Different preset or thread count tracks independently
+        tracker.begin_run();
+        let (_delta_other_t, is_best_other_t) =
+            tracker.finish_run_for(BenchPreset::Quick, 1, 52.0, 0, false);
+        assert!(is_best_other_t);
+        assert_eq!(tracker.best_elapsed_for(BenchPreset::Quick, 1), Some(52.0));
+        assert_eq!(tracker.best_elapsed_for(BenchPreset::Quick, 16), Some(4.80));
+
+        tracker.begin_run();
+        let (_delta_other_p, is_best_other_p) =
+            tracker.finish_run_for(BenchPreset::Standard, 16, 19.5, 0, false);
+        assert!(is_best_other_p);
+        assert_eq!(
+            tracker.best_elapsed_for(BenchPreset::Standard, 16),
+            Some(19.5)
+        );
+        assert_eq!(tracker.best_elapsed_for(BenchPreset::Quick, 16), Some(4.80));
     }
 }

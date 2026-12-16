@@ -7,16 +7,16 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-const CHUNK_ITERS: u64 = 4096;
+const CHUNK_ITERS: u64 = 16_384;
 
 /// Benchmark duration preset controlling total compute iterations across all threads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BenchPreset {
-    /// Quick stability check (`32_000_000` total steps).
+    /// Quick stability check (`2_500_000_000` total steps, ~5s on 16 threads).
     Quick,
-    /// Standard stability check (`256_000_000` total steps).
+    /// Standard stability check (`10_000_000_000` total steps, ~20s on 16 threads).
     Standard,
-    /// Extended stability check (`960_000_000` total steps).
+    /// Extended stability check (`30_000_000_000` total steps, ~60s on 16 threads).
     Extended,
     /// Custom total step count (primarily for fast unit tests).
     Custom(u64),
@@ -26,9 +26,9 @@ impl BenchPreset {
     /// Returns the fixed total number of deterministic compute steps split across worker threads.
     pub fn iterations(self) -> u64 {
         match self {
-            Self::Quick => 32_000_000,
-            Self::Standard => 256_000_000,
-            Self::Extended => 960_000_000,
+            Self::Quick => 2_500_000_000,
+            Self::Standard => 10_000_000_000,
+            Self::Extended => 30_000_000_000,
             Self::Custom(iters) => iters,
         }
     }
@@ -113,22 +113,27 @@ fn run_chunk(
 
 fn report_progress(
     progress_guard: &Mutex<f32>,
+    last_reported_mille: &AtomicU64,
+    mille: u64,
     progress: f32,
     on_progress: &(dyn Fn(f32) + Send + Sync),
 ) {
     let mut max_progress = progress_guard.lock().expect("progress mutex poisoned");
     if progress > *max_progress {
         *max_progress = progress;
+        last_reported_mille.fetch_max(mille, Ordering::Relaxed);
         on_progress(progress);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_worker(
     total_iters: u64,
     total_chunks: u64,
     next_chunk: &AtomicU64,
     cancel: &AtomicBool,
     completed_total: &AtomicU64,
+    last_reported_mille: &AtomicU64,
     progress_guard: &Mutex<f32>,
     on_progress: &(dyn Fn(f32) + Send + Sync),
 ) -> WorkerOutcome {
@@ -162,8 +167,20 @@ fn run_worker(
 
         let chunk_len = end_step - start_step;
         let done = completed_total.fetch_add(chunk_len, Ordering::Relaxed) + chunk_len;
-        let progress = ((done as f64) / total_work).clamp(0.0, 1.0) as f32;
-        report_progress(progress_guard, progress, on_progress);
+        let mille = ((u128::from(done) * 1000) / u128::from(total_iters)) as u64;
+        if total_chunks <= 1000
+            || done >= total_iters
+            || mille > last_reported_mille.load(Ordering::Relaxed)
+        {
+            let progress = ((done as f64) / total_work).clamp(0.0, 1.0) as f32;
+            report_progress(
+                progress_guard,
+                last_reported_mille,
+                mille,
+                progress,
+                on_progress,
+            );
+        }
     }
 
     WorkerOutcome {
@@ -200,6 +217,7 @@ pub fn run_benchmark(
     let total_chunks = total_iters.div_ceil(CHUNK_ITERS);
     let next_chunk = AtomicU64::new(0);
     let completed_total = AtomicU64::new(0);
+    let last_reported_mille = AtomicU64::new(0);
     let progress_guard = Mutex::new(0.0f32);
 
     let outcomes = std::thread::scope(|scope| {
@@ -208,6 +226,7 @@ pub fn run_benchmark(
             let next_chunk_ref = &next_chunk;
             let cancel_ref = cancel.as_ref();
             let completed_ref = &completed_total;
+            let last_mille_ref = &last_reported_mille;
             let progress_guard_ref = &progress_guard;
             let on_progress_ref = &on_progress;
             handles.push(scope.spawn(move || {
@@ -217,6 +236,7 @@ pub fn run_benchmark(
                     next_chunk_ref,
                     cancel_ref,
                     completed_ref,
+                    last_mille_ref,
                     progress_guard_ref,
                     on_progress_ref,
                 )
@@ -240,7 +260,13 @@ pub fn run_benchmark(
     }
 
     if !any_cancelled {
-        report_progress(&progress_guard, 1.0, &on_progress);
+        report_progress(
+            &progress_guard,
+            &last_reported_mille,
+            1000,
+            1.0,
+            &on_progress,
+        );
     }
 
     BenchResult {
@@ -322,9 +348,9 @@ mod tests {
 
     #[test]
     fn preset_iteration_counts_match_spec() {
-        assert_eq!(BenchPreset::Quick.iterations(), 32_000_000);
-        assert_eq!(BenchPreset::Standard.iterations(), 256_000_000);
-        assert_eq!(BenchPreset::Extended.iterations(), 960_000_000);
+        assert_eq!(BenchPreset::Quick.iterations(), 2_500_000_000);
+        assert_eq!(BenchPreset::Standard.iterations(), 10_000_000_000);
+        assert_eq!(BenchPreset::Extended.iterations(), 30_000_000_000);
         assert_eq!(BenchPreset::Custom(123).iterations(), 123);
     }
 
