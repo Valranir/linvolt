@@ -219,3 +219,47 @@ fn apply_custom_config_file_works_in_mock_dry_run() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn mock_status_dry_run_json_skips_fivr_readback_with_note() {
+    let out = run_cli(&["--mock", "--dry-run", "--json", "status"]);
+    assert!(
+        out.status.success(),
+        "expected dry-run status to succeed, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let json: Value = serde_json::from_slice(&out.stdout).expect("stdout must be valid JSON");
+    assert!(
+        json["fivr"].is_null(),
+        "expected fivr: null in dry-run mode, got {}",
+        json["fivr"]
+    );
+    let notes = json["notes"].as_array().expect("notes must be an array");
+    assert!(
+        notes.iter().any(|n| n
+            .as_str()
+            .is_some_and(|s| s.contains("FIVR readback skipped"))),
+        "expected dry-run FIVR note in {notes:?}"
+    );
+}
+
+#[test]
+fn status_and_apply_without_backend_emit_valid_json_when_json_flag_set() {
+    for args in [
+        vec!["--json", "status"],
+        vec!["--json", "apply", "--profile", "Performance"],
+    ] {
+        let out = run_cli(&args);
+        assert!(
+            out.status.success(),
+            "expected clean exit for {args:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: Value = serde_json::from_slice(&out.stdout).expect("stdout must be valid JSON");
+        assert_eq!(json["status"], "unimplemented");
+        assert!(json["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("--mock") && m.contains("--direct")));
+    }
+}

@@ -121,14 +121,23 @@ fn build_backend(cli: &Cli) -> Option<Box<dyn HardwareBackend>> {
     }
 }
 
-fn require_backend_or_notice(cli: &Cli) -> Option<Box<dyn HardwareBackend>> {
+fn require_backend_or_notice(
+    cli: &Cli,
+) -> Result<Option<Box<dyn HardwareBackend>>, Box<dyn Error>> {
     let backend = build_backend(cli);
     if backend.is_none() {
-        println!(
-            "linvoltd D-Bus daemon is not yet implemented (Phase 2). Pass --mock for simulated hardware or --direct (as root) for direct Linux access."
-        );
+        let msg = "linvoltd D-Bus daemon is not yet implemented (Phase 2). Pass --mock for simulated hardware or --direct (as root) for direct Linux access.";
+        if cli.json {
+            let payload = serde_json::json!({
+                "status": "unimplemented",
+                "message": msg,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else {
+            println!("{msg}");
+        }
     }
-    backend
+    Ok(backend)
 }
 
 fn run_status(backend: &dyn HardwareBackend, json: bool) -> Result<(), Box<dyn Error>> {
@@ -141,7 +150,7 @@ fn run_status(backend: &dyn HardwareBackend, json: bool) -> Result<(), Box<dyn E
             Ok(reading) => fivr_readings.push(reading),
             Err(LinvoltError::ReadOnlyMode) => {
                 notes.push(
-                    "FIVR offsets unavailable in read-only mode (reading MSR 0x150 requires a latch write)"
+                    "FIVR readback skipped in --read-only/--dry-run mode (OC mailbox 0x150 requires live read-command write)"
                         .to_string(),
                 );
                 fivr_available = false;
@@ -464,7 +473,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     match &cli.command {
         Commands::Status => {
-            let Some(backend) = require_backend_or_notice(&cli) else {
+            let Some(backend) = require_backend_or_notice(&cli)? else {
                 return Ok(());
             };
             run_status(&*backend, cli.json)
@@ -474,7 +483,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             config,
             allow_lock,
         } => {
-            let Some(backend) = require_backend_or_notice(&cli) else {
+            let Some(backend) = require_backend_or_notice(&cli)? else {
                 return Ok(());
             };
             run_apply(&*backend, profile, config.clone(), *allow_lock, cli.json)

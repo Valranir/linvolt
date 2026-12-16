@@ -115,6 +115,9 @@ pub fn read_plane(
     backend: &dyn HardwareBackend,
     plane: VoltagePlane,
 ) -> Result<PlaneReading, LinvoltError> {
+    if backend.access_mode() == AccessMode::DryRun {
+        return Err(LinvoltError::ReadOnlyMode);
+    }
     let cmd = build_read_cmd(plane);
     let _ = backend.write_msr(0, MSR_OC_MAILBOX, cmd, &format!("FIVR read {plane}"))?;
     let raw = backend.read_msr(0, MSR_OC_MAILBOX)?;
@@ -284,6 +287,18 @@ mod tests {
             assert_eq!(reading.plane, plane);
             assert!((reading.offset_mv - mv).abs() < 1.0);
         }
+    }
+
+    #[test]
+    fn read_plane_in_dry_run_mode_returns_read_only_error_without_planning_writes() {
+        let dry = MockBackend::new_i5_13450hx(AccessMode::DryRun);
+        assert!(matches!(
+            read_plane(&dry, VoltagePlane::Core),
+            Err(LinvoltError::ReadOnlyMode)
+        ));
+        let (msr_plans, sysfs_plans) = dry.drain_dry_run_plans();
+        assert!(msr_plans.is_empty());
+        assert!(sysfs_plans.is_empty());
     }
 
     #[test]

@@ -89,6 +89,13 @@ impl MockBackend {
         state.msrs.retain(|&(_, r), _| r != reg);
         state.msrs.insert((0, reg), val);
     }
+
+    /// Removes a mock sysfs node regardless of [`AccessMode`], for test fixture setup.
+    pub fn remove_sysfs(&self, rel_path: &str) {
+        let norm = normalize_rel_path(rel_path);
+        let mut state = self.state.lock().expect("mock state mutex poisoned");
+        state.sysfs.remove(norm);
+    }
 }
 
 fn base_mock_state(num_cpus: u32, num_physical_cores: usize) -> MockState {
@@ -97,6 +104,7 @@ fn base_mock_state(num_cpus: u32, num_physical_cores: usize) -> MockState {
     // PL1: 55W (440 = 0x1B8), enable=1, clamp=1, tau=28s (0x6E << 17) -> 0x00DD_81B8
     // PL2: 157W (1256 = 0x4E8), enable=1, clamp=0, tau=0.00244s (0x21 << 17) -> 0x0042_84E8
     msrs.insert((0, MSR_PKG_POWER_LIMIT), 0x0042_84E8_00DD_81B8);
+    msrs.insert((0, 0x1A0), 0);
     msrs.insert((0, MSR_TEMPERATURE_TARGET), 100 << 16);
     msrs.insert((0, MSR_POWER_CTL), 0x1);
     msrs.insert((0, MSR_CORE_PERF_LIMIT_REASONS), 0);

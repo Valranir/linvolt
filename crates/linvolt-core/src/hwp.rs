@@ -48,11 +48,15 @@ pub struct HwpState {
 }
 
 /// Desired HWP EPP and frequency bound configuration (`None` fields are left unchanged).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct HwpConfig {
+    #[serde(default)]
     pub epp: Option<String>,
+    #[serde(default)]
     pub p_core_freq: Option<FreqBounds>,
+    #[serde(default)]
     pub e_core_freq: Option<FreqBounds>,
+    #[serde(default)]
     pub global_freq: Option<FreqBounds>,
 }
 
@@ -162,13 +166,15 @@ pub fn apply_hwp(backend: &dyn HardwareBackend, cfg: &HwpConfig) -> Result<(), L
         if let Some(bounds) = bounds_opt {
             let min_mhz = bounds.min_mhz.clamp(domain.hw_min_mhz, domain.hw_max_mhz);
             let max_mhz = bounds.max_mhz.clamp(domain.hw_min_mhz, domain.hw_max_mhz);
-            let min_khz = min_mhz.saturating_mul(1000).to_string();
+            let min_khz_u32 = min_mhz.saturating_mul(1000);
+            let min_khz = min_khz_u32.to_string();
             let max_khz = max_mhz.saturating_mul(1000).to_string();
-            let raise_max_first = min_mhz > domain.scaling_max_mhz;
 
             for &policy in &domain.policies {
                 let min_path = format!("{CPUFREQ_DIR}/policy{policy}/scaling_min_freq");
                 let max_path = format!("{CPUFREQ_DIR}/policy{policy}/scaling_max_freq");
+                let current_max_khz = read_khz(backend, &max_path).unwrap_or(0);
+                let raise_max_first = min_khz_u32 > current_max_khz;
                 if raise_max_first {
                     let _ = backend.write_sysfs(&max_path, &max_khz)?;
                     let _ = backend.write_sysfs(&min_path, &min_khz)?;
@@ -428,6 +434,83 @@ mod tests {
         assert_eq!(
             st_dry.domains[0].epp.as_deref(),
             Some("balance_performance")
+        );
+    }
+
+    #[test]
+    fn raise_max_first_is_evaluated_per_policy() {
+        let rw = MockBackend::new_uniform_8t(AccessMode::ReadWrite);
+        // Set policy1's scaling_max_freq lower than target min_mhz (3000 MHz), while policy0 stays at 4200 MHz.
+        rw.write_sysfs(
+            "devices/system/cpu/cpufreq/policy1/scaling_max_freq",
+            "2000000",
+        )
+        .unwrap();
+
+        apply_hwp(
+            &rw,
+            &HwpConfig {
+                epp: None,
+                p_core_freq: None,
+                e_core_freq: None,
+                global_freq: Some(FreqBounds {
+                    min_mhz: 3000,
+                    max_mhz: 4000,
+                }),
+            },
+        )
+        .unwrap();
+
+        // Check via DryRun on a backend with policy1 scaling_max_freq = 2000 MHz vs policy0 = 4200 MHz.
+        let tmp = std::env::temp_dir().join("linvolt_test_hwp_per_policy_order");
+        let _ = std::fs::remove_dir_all(&tmp);
+        for (id, max_khz) in [(0u32, "4200000"), (1u32, "2000000")] {
+            let dir = tmp.join(format!("devices/system/cpu/cpufreq/policy{id}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("cpuinfo_min_freq"), "800000").unwrap();
+            std::fs::write(dir.join("cpuinfo_max_freq"), "4200000").unwrap();
+            std::fs::write(dir.join("scaling_min_freq"), "800000").unwrap();
+            std::fs::write(dir.join("scaling_max_freq"), max_khz).unwrap();
+        }
+        let dry = crate::backend::linux::LinuxBackend::with_roots(
+            tmp.clone(),
+            tmp.join("no_dev_cpu"),
+            AccessMode::DryRun,
+        );
+        apply_hwp(
+            &dry,
+            &HwpConfig {
+                epp: None,
+                p_core_freq: None,
+                e_core_freq: None,
+                global_freq: Some(FreqBounds {
+                    min_mhz: 3000,
+                    max_mhz: 4000,
+                }),
+            },
+        )
+        .unwrap();
+        let (_, sysfs_plans) = dry.drain_dry_run_plans();
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(sysfs_plans.len(), 4);
+        // policy0: 3000 <= 4200 -> min first, then max
+        assert_eq!(
+            sysfs_plans[0].path,
+            "devices/system/cpu/cpufreq/policy0/scaling_min_freq"
+        );
+        assert_eq!(
+            sysfs_plans[1].path,
+            "devices/system/cpu/cpufreq/policy0/scaling_max_freq"
+        );
+        // policy1: 3000 > 2000 -> max first, then min
+        assert_eq!(
+            sysfs_plans[2].path,
+            "devices/system/cpu/cpufreq/policy1/scaling_max_freq"
+        );
+        assert_eq!(
+            sysfs_plans[3].path,
+            "devices/system/cpu/cpufreq/policy1/scaling_min_freq"
         );
     }
 }

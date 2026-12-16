@@ -127,8 +127,8 @@ impl HardwareBackend for LinuxBackend {
             return Err(LinvoltError::MsrUnavailable(self.msr_access));
         }
 
-        let old_value = self.read_msr(cpu, reg)?;
         if self.mode == AccessMode::DryRun {
+            let old_value = self.read_msr(cpu, reg)?;
             let plan = MsrWritePlan {
                 cpu,
                 register: reg,

@@ -127,7 +127,7 @@ impl PowerMeter {
         let delta_uj = if curr_uj >= prev_uj {
             curr_uj - prev_uj
         } else if prev_uj <= max_range_uj {
-            (max_range_uj - prev_uj) + curr_uj
+            (max_range_uj - prev_uj).checked_add(curr_uj)?
         } else {
             return None;
         };

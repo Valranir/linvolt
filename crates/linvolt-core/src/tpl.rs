@@ -67,11 +67,15 @@ pub struct TplState {
 }
 
 /// Desired TPL configuration to apply via `MSR 0x610` and optional `intel-rapl-mmio` sync.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct TplConfig {
+    #[serde(default)]
     pub pl1: Option<PowerLimit>,
+    #[serde(default)]
     pub pl2: Option<PowerLimit>,
+    #[serde(default)]
     pub sync_mmio: bool,
+    #[serde(default)]
     pub allow_lock: bool,
 }
 

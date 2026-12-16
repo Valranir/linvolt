@@ -30,10 +30,13 @@ pub struct ThermalState {
 }
 
 /// Desired thermal and throttling configuration (`None` fields are left unchanged).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ThermalConfig {
+    #[serde(default)]
     pub bd_prochot_enabled: Option<bool>,
+    #[serde(default)]
     pub prochot_offset_c: Option<u8>,
+    #[serde(default)]
     pub turbo_disabled: Option<bool>,
 }
 
@@ -91,7 +94,18 @@ pub fn apply_thermal(
 
     if let Some(turbo_disabled) = cfg.turbo_disabled {
         let val = if turbo_disabled { "1" } else { "0" };
-        let _ = backend.write_sysfs(NO_TURBO_PATH, val)?;
+        match backend.write_sysfs(NO_TURBO_PATH, val) {
+            Ok(_) => {}
+            Err(LinvoltError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                if read_turbo_disabled(backend)? != turbo_disabled {
+                    return Err(LinvoltError::Io {
+                        path: NO_TURBO_PATH.to_string(),
+                        source,
+                    });
+                }
+            }
+            Err(err) => return Err(err),
+        }
     }
 
     Ok(())
