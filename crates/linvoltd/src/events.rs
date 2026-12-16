@@ -52,11 +52,11 @@ pub fn handle_power_source_change<B: HardwareBackend>(
     Ok(true)
 }
 
-/// Re-applies the currently active profile after system resume from sleep (no-op in Safe Mode).
+/// Re-applies the currently active profile after system resume from sleep (no-op in Safe Mode or before any profile is applied).
 pub fn handle_resume<B: HardwareBackend>(
     ctrl: &mut DaemonController<B>,
 ) -> Result<bool, LinvoltError> {
-    if ctrl.is_safe_mode() {
+    if ctrl.is_safe_mode() || !ctrl.is_profile_applied() {
         return Ok(false);
     }
     ctrl.reapply_active()?;

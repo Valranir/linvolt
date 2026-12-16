@@ -6,9 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use linvolt_core::backend::HardwareBackend;
+use linvolt_core::backend::{HardwareBackend, MsrAccess};
 use linvolt_core::config::{Config, HardwareBaseline};
 use linvolt_core::error::LinvoltError;
+use linvolt_core::hwp::read_hwp;
+use linvolt_core::thermal::ThermalState;
+use linvolt_core::tpl::{PowerLimit, TplState};
 use serde::{Deserialize, Serialize};
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -107,8 +110,23 @@ fn write_atomic_synced(target: &Path, bytes: &[u8]) -> Result<(), LinvoltError> 
     result
 }
 
+/// Result of loading or capturing a boot-time [`HardwareBaseline`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct BaselineLoad {
+    pub baseline: HardwareBaseline,
+    pub msr_degraded: bool,
+}
+
 /// Loads and validates `paths.config_path`, or initializes it with [`Config::default_builtin`].
 pub fn load_or_init_config(paths: &DaemonPaths) -> Result<Config, LinvoltError> {
+    load_or_init_config_with_persist(paths, true)
+}
+
+/// Loads and validates `paths.config_path`, initializing [`Config::default_builtin`] in memory or persisting if `persist` is `true`.
+pub fn load_or_init_config_with_persist(
+    paths: &DaemonPaths,
+    persist: bool,
+) -> Result<Config, LinvoltError> {
     match std::fs::read_to_string(&paths.config_path) {
         Ok(raw) => {
             let cfg: Config = toml::from_str(&raw).map_err(|e| {
@@ -122,7 +140,9 @@ pub fn load_or_init_config(paths: &DaemonPaths) -> Result<Config, LinvoltError> 
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
             let cfg = Config::default_builtin();
-            save_config_atomic(paths, &cfg)?;
+            if persist {
+                save_config_atomic(paths, &cfg)?;
+            }
             Ok(cfg)
         }
         Err(e) => Err(io_err(&paths.config_path, e)),
@@ -137,24 +157,103 @@ pub fn save_config_atomic(paths: &DaemonPaths, cfg: &Config) -> Result<(), Linvo
     write_atomic_synced(&paths.config_path, serialized.as_bytes())
 }
 
+fn capture_degraded_baseline(
+    backend: &dyn HardwareBackend,
+) -> Result<HardwareBaseline, LinvoltError> {
+    let hwp = read_hwp(backend)?;
+    let turbo_disabled = match backend.read_sysfs("devices/system/cpu/intel_pstate/no_turbo") {
+        Ok(raw) => raw.trim() == "1",
+        Err(LinvoltError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
+
+    Ok(HardwareBaseline {
+        tpl: TplState {
+            pl1: PowerLimit {
+                watts: 0.0,
+                tau_secs: 1.0,
+                enabled: false,
+                clamped: false,
+            },
+            pl2: PowerLimit {
+                watts: 0.0,
+                tau_secs: 1.0,
+                enabled: false,
+                clamped: false,
+            },
+            locked: false,
+            mmio_pl1_w: None,
+            mmio_pl2_w: None,
+        },
+        thermal: ThermalState {
+            bd_prochot_enabled: true,
+            tjmax_c: 0,
+            prochot_offset_c: 0,
+            turbo_disabled,
+        },
+        hwp,
+    })
+}
+
 /// Loads the boot-time [`HardwareBaseline`] from `paths.baseline_path`, or captures and persists it once.
 pub fn load_or_capture_baseline(
     paths: &DaemonPaths,
     backend: &dyn HardwareBackend,
 ) -> Result<HardwareBaseline, LinvoltError> {
+    load_or_capture_baseline_for_daemon(paths, backend, true).map(|load| load.baseline)
+}
+
+/// Loads or captures [`HardwareBaseline`], falling back to sysfs-only degraded mode without writing a fake baseline when MSRs are unavailable.
+pub fn load_or_capture_baseline_for_daemon(
+    paths: &DaemonPaths,
+    backend: &dyn HardwareBackend,
+    persist: bool,
+) -> Result<BaselineLoad, LinvoltError> {
+    let msr_unavailable = backend.msr_access() != MsrAccess::Available;
     match std::fs::read_to_string(&paths.baseline_path) {
-        Ok(raw) => serde_json::from_str(&raw).map_err(|e| {
-            LinvoltError::Parse(format!(
-                "failed to parse baseline at {}: {e}",
-                paths.baseline_path.display()
-            ))
-        }),
+        Ok(raw) => {
+            let baseline = serde_json::from_str(&raw).map_err(|e| {
+                LinvoltError::Parse(format!(
+                    "failed to parse baseline at {}: {e}",
+                    paths.baseline_path.display()
+                ))
+            })?;
+            Ok(BaselineLoad {
+                baseline,
+                msr_degraded: msr_unavailable,
+            })
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            let baseline = HardwareBaseline::capture(backend)?;
-            let serialized = serde_json::to_string_pretty(&baseline)
-                .map_err(|e| LinvoltError::Parse(format!("failed to serialize baseline: {e}")))?;
-            write_atomic_synced(&paths.baseline_path, serialized.as_bytes())?;
-            Ok(baseline)
+            if msr_unavailable {
+                let baseline = capture_degraded_baseline(backend)?;
+                return Ok(BaselineLoad {
+                    baseline,
+                    msr_degraded: true,
+                });
+            }
+
+            match HardwareBaseline::capture(backend) {
+                Ok(baseline) => {
+                    if persist {
+                        let serialized = serde_json::to_string_pretty(&baseline).map_err(|e| {
+                            LinvoltError::Parse(format!("failed to serialize baseline: {e}"))
+                        })?;
+                        write_atomic_synced(&paths.baseline_path, serialized.as_bytes())?;
+                    }
+                    Ok(BaselineLoad {
+                        baseline,
+                        msr_degraded: false,
+                    })
+                }
+                Err(LinvoltError::MsrUnavailable(_)) => {
+                    let baseline = capture_degraded_baseline(backend)?;
+                    Ok(BaselineLoad {
+                        baseline,
+                        msr_degraded: true,
+                    })
+                }
+                Err(err) => Err(err),
+            }
         }
         Err(e) => Err(io_err(&paths.baseline_path, e)),
     }
@@ -164,16 +263,20 @@ pub fn load_or_capture_baseline(
 pub fn check_stale_pending_apply(
     paths: &DaemonPaths,
 ) -> Result<Option<PendingApplyMarker>, LinvoltError> {
-    match std::fs::read_to_string(&paths.pending_apply_path) {
-        Ok(raw) => {
-            let marker: PendingApplyMarker = serde_json::from_str(&raw).map_err(|e| {
-                LinvoltError::Parse(format!(
-                    "failed to parse pending_apply marker at {}: {e}",
+    match std::fs::read(&paths.pending_apply_path) {
+        Ok(raw) => match serde_json::from_slice::<PendingApplyMarker>(&raw) {
+            Ok(marker) => Ok(Some(marker)),
+            Err(err) => {
+                eprintln!(
+                    "linvoltd: warning: failed to parse pending_apply marker at {} ({err}); entering Safe Mode",
                     paths.pending_apply_path.display()
-                ))
-            })?;
-            Ok(Some(marker))
-        }
+                );
+                Ok(Some(PendingApplyMarker {
+                    profile: "<corrupted>".to_string(),
+                    timestamp_unix: 0,
+                }))
+            }
+        },
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io_err(&paths.pending_apply_path, e)),
     }
@@ -363,5 +466,28 @@ mod tests {
 
         // Empty parent path resolves to "." when syncing parent directory.
         sync_parent_dir(Path::new("")).unwrap();
+    }
+
+    #[test]
+    fn corrupted_or_empty_pending_apply_returns_corrupted_marker_for_safe_mode() {
+        let dir = TempDirGuard::new("corrupted-pending");
+        let paths = DaemonPaths::in_temp_dir(dir.path());
+        std::fs::create_dir_all(paths.pending_apply_path.parent().unwrap()).unwrap();
+
+        // Empty file (e.g. `touch pending_apply` or truncated crash)
+        std::fs::write(&paths.pending_apply_path, b"").unwrap();
+        let empty_marker = check_stale_pending_apply(&paths)
+            .unwrap()
+            .expect("empty pending_apply must trigger Safe Mode");
+        assert_eq!(empty_marker.profile, "<corrupted>");
+        assert_eq!(empty_marker.timestamp_unix, 0);
+
+        // Non-UTF-8 / garbage bytes
+        std::fs::write(&paths.pending_apply_path, b"\xff\xfe{not json").unwrap();
+        let garbage_marker = check_stale_pending_apply(&paths)
+            .unwrap()
+            .expect("garbage pending_apply must trigger Safe Mode");
+        assert_eq!(garbage_marker.profile, "<corrupted>");
+        assert_eq!(garbage_marker.timestamp_unix, 0);
     }
 }

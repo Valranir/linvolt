@@ -8,6 +8,7 @@ use clap::Parser;
 use linvolt_core::backend::linux::LinuxBackend;
 use linvolt_core::backend::mock::MockBackend;
 use linvolt_core::backend::{AccessMode, HardwareBackend};
+use linvolt_core::ApplyReport;
 use linvoltd::controller::DaemonController;
 use linvoltd::dbus::DaemonService;
 use linvoltd::enforcer::reconcile_power_limits_once;
@@ -119,6 +120,26 @@ async fn shutdown_signal() {
     }
 }
 
+fn log_dry_run_report(profile: &str, report: &ApplyReport) {
+    eprintln!(
+        "linvoltd: dry-run startup profile '{profile}' ({} MSR write(s), {} sysfs write(s))",
+        report.msr_plans.len(),
+        report.sysfs_plans.len()
+    );
+    for plan in &report.msr_plans {
+        eprintln!(
+            "linvoltd:   [dry-run] MSR 0x{:03X} [cpu {}]: 0x{:016X} -> 0x{:016X} ({})",
+            plan.register, plan.cpu, plan.old_value, plan.new_value, plan.description
+        );
+    }
+    for plan in &report.sysfs_plans {
+        eprintln!(
+            "linvoltd:   [dry-run] SYSFS {}: '{}' -> '{}'",
+            plan.path, plan.old_value, plan.new_value
+        );
+    }
+}
+
 async fn run_with_backend<B: HardwareBackend + 'static>(
     cli: &Cli,
     backend: Arc<B>,
@@ -135,11 +156,13 @@ async fn run_with_backend<B: HardwareBackend + 'static>(
         None => false,
     };
 
-    let controller = Arc::new(Mutex::new(DaemonController::bootstrap(
-        backend,
-        paths.clone(),
-        on_battery,
-    )?));
+    let ctrl = DaemonController::bootstrap(backend, paths.clone(), on_battery)?;
+    if ctrl.backend().access_mode() == AccessMode::DryRun {
+        if let Some(report) = ctrl.startup_report() {
+            log_dry_run_report(ctrl.active_profile_name(), report);
+        }
+    }
+    let controller = Arc::new(Mutex::new(ctrl));
 
     let _service_conn = if cli.mock || cli.session_bus {
         eprintln!(
@@ -206,7 +229,7 @@ async fn run_with_backend<B: HardwareBackend + 'static>(
     }
 
     let ctrl = controller.lock().await;
-    if !ctrl.is_safe_mode() {
+    if !ctrl.is_safe_mode() && ctrl.backend().access_mode() == AccessMode::ReadWrite {
         clear_pending_apply(&paths)?;
     }
 

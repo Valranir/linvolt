@@ -1,6 +1,5 @@
 [Unit]
 Description=linvolt Hardware-Safe Intel CPU Tuning Daemon
-Documentation=man:linvoltd(8)
 After=dbus.service upower.service systemd-logind.service
 Wants=dbus.service
 
@@ -22,7 +21,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 NoNewPrivileges=yes
-ReadWritePaths=/etc/linvolt /var/lib/linvolt /run/linvolt /sys/class/powercap /sys/devices/system/cpu /dev/cpu
+ReadWritePaths=/etc/linvolt /var/lib/linvolt /run/linvolt -/sys/class/powercap -/sys/devices/system/cpu -/dev/cpu
 
 [Install]
 WantedBy=multi-user.target

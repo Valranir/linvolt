@@ -1,13 +1,16 @@
 //! Periodic read-first EC/DPTF power-limit enforcement loop for `linvoltd`.
 
-use linvolt_core::backend::HardwareBackend;
+use linvolt_core::backend::{AccessMode, HardwareBackend};
 use linvolt_core::error::LinvoltError;
-use linvolt_core::tpl::{apply_tpl, read_tpl, PowerLimit, TplConfig};
+use linvolt_core::tpl::{
+    apply_tpl, decode_tau, encode_tau, read_tpl, PowerLimit, RaplUnits, TplConfig,
+    MSR_RAPL_POWER_UNIT,
+};
 
 use crate::controller::DaemonController;
 
 const POWER_TOLERANCE_WATTS: f64 = 0.25;
-const TAU_RELATIVE_TOLERANCE: f64 = 0.10;
+const TAU_RELATIVE_TOLERANCE: f64 = 0.15;
 
 /// Outcome of a single [`reconcile_power_limits_once`] pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,10 +23,24 @@ pub enum EnforceOutcome {
     ReappliedLimits,
 }
 
-fn limit_in_sync(current: &PowerLimit, target: &PowerLimit) -> bool {
+fn quantized_tau_secs(target_tau: f64, units: Option<&RaplUnits>) -> Option<f64> {
+    let u = units?;
+    let bits = encode_tau(target_tau, u.time_unit_s).ok()?;
+    Some(decode_tau(bits, u.time_unit_s))
+}
+
+fn limit_in_sync(current: &PowerLimit, target: &PowerLimit, units: Option<&RaplUnits>) -> bool {
     let watts_ok = (current.watts - target.watts).abs() <= POWER_TOLERANCE_WATTS;
-    let tau_tol = target.tau_secs.abs() * TAU_RELATIVE_TOLERANCE;
-    let tau_ok = (current.tau_secs - target.tau_secs).abs() <= tau_tol;
+    let tau_ok = match quantized_tau_secs(target.tau_secs, units) {
+        Some(expected_tau) => {
+            let tol = (expected_tau.abs() * 1e-6).max(1e-9);
+            (current.tau_secs - expected_tau).abs() <= tol
+        }
+        None => {
+            let tau_tol = target.tau_secs.abs() * TAU_RELATIVE_TOLERANCE;
+            (current.tau_secs - target.tau_secs).abs() <= tau_tol
+        }
+    };
     watts_ok && tau_ok && current.enabled == target.enabled && current.clamped == target.clamped
 }
 
@@ -46,7 +63,11 @@ pub fn reconcile_power_limits_once<B: HardwareBackend>(
     if ctrl.is_safe_mode() {
         return Ok(EnforceOutcome::SkippedSafeMode);
     }
-    if ctrl.enforce_interval_secs() == 0 {
+    if ctrl.backend().access_mode() != AccessMode::ReadWrite
+        || !ctrl.is_profile_applied()
+        || ctrl.is_msr_degraded()
+        || ctrl.enforce_interval_secs() == 0
+    {
         return Ok(EnforceOutcome::SkippedDisabled);
     }
     if ctrl.is_watchdog_active() {
@@ -63,15 +84,21 @@ pub fn reconcile_power_limits_once<B: HardwareBackend>(
         return Ok(EnforceOutcome::SkippedLocked);
     }
 
+    let units = ctrl
+        .backend()
+        .read_msr(0, MSR_RAPL_POWER_UNIT)
+        .ok()
+        .map(RaplUnits::decode);
+
     let tpl_cfg = &resolved.tpl;
     let pl1_ok = tpl_cfg
         .pl1
         .as_ref()
-        .is_none_or(|target| limit_in_sync(&current.pl1, target));
+        .is_none_or(|target| limit_in_sync(&current.pl1, target, units.as_ref()));
     let pl2_ok = tpl_cfg
         .pl2
         .as_ref()
-        .is_none_or(|target| limit_in_sync(&current.pl2, target));
+        .is_none_or(|target| limit_in_sync(&current.pl2, target, units.as_ref()));
     let mmio_pl1_ok = mmio_in_sync(current.mmio_pl1_w, tpl_cfg.pl1.as_ref(), tpl_cfg.sync_mmio);
     let mmio_pl2_ok = mmio_in_sync(current.mmio_pl2_w, tpl_cfg.pl2.as_ref(), tpl_cfg.sync_mmio);
 
@@ -445,5 +472,38 @@ mod tests {
             assert!(backend.msr_writes().is_empty());
             assert!(backend.sysfs_writes().is_empty());
         }
+    }
+
+    #[test]
+    fn midpoint_tau_quantization_remains_in_sync_without_repeated_rewrites() {
+        let dir = TempDirGuard::new("midpoint-tau");
+        let paths = DaemonPaths::in_temp_dir(dir.path());
+        let mut cfg = Config::default_builtin();
+        cfg.ac_profile = "Performance".to_string();
+        cfg.enforce_interval_secs = 5;
+        cfg.profiles
+            .get_mut("Performance")
+            .unwrap()
+            .tpl
+            .as_mut()
+            .unwrap()
+            .pl1
+            .as_mut()
+            .unwrap()
+            .tau_secs = 1.125;
+        save_config_atomic(&paths, &cfg).unwrap();
+
+        let backend = Arc::new(CountingBackend::new(MockBackend::new_i5_13450hx(
+            AccessMode::ReadWrite,
+        )));
+        let ctrl = DaemonController::bootstrap(Arc::clone(&backend), paths, false).unwrap();
+
+        backend.reset_counts();
+        assert_eq!(
+            reconcile_power_limits_once(&ctrl).unwrap(),
+            EnforceOutcome::InSync
+        );
+        assert!(backend.msr_writes().is_empty());
+        assert!(backend.sysfs_writes().is_empty());
     }
 }

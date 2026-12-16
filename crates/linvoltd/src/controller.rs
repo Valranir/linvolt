@@ -8,15 +8,15 @@ use linvolt_core::backend::{AccessMode, HardwareBackend, MsrAccess};
 use linvolt_core::config::{ApplyReport, Config, HardwareBaseline, Profile, ResolvedProfile};
 use linvolt_core::error::LinvoltError;
 use linvolt_core::fivr::{read_plane, PlaneReading, VoltagePlane};
-use linvolt_core::hwp::{read_hwp, HwpState};
+use linvolt_core::hwp::{apply_hwp, read_hwp, HwpState};
 use linvolt_core::telemetry::{clear_latched_limit_reasons, PowerMeter, TelemetrySnapshot};
 use linvolt_core::thermal::{read_thermal, ThermalState};
 use linvolt_core::tpl::{read_tpl, TplState};
 use serde::{Deserialize, Serialize};
 
 use crate::state::{
-    check_stale_pending_apply, clear_pending_apply, load_or_capture_baseline, load_or_init_config,
-    save_config_atomic, write_pending_apply_synced, DaemonPaths,
+    check_stale_pending_apply, clear_pending_apply, load_or_capture_baseline_for_daemon,
+    load_or_init_config_with_persist, save_config_atomic, write_pending_apply_synced, DaemonPaths,
 };
 
 const BOOT_GUARD_MIN_UPTIME_SECS: u64 = 30;
@@ -71,6 +71,9 @@ pub struct DaemonController<B: HardwareBackend> {
     current_allow_lock: bool,
     dirty: bool,
     safe_mode: bool,
+    profile_applied: bool,
+    msr_degraded: bool,
+    startup_report: Option<ApplyReport>,
     watchdog: Option<WatchdogPending>,
     boot_guard_cleared: bool,
     power_meter: PowerMeter,
@@ -83,9 +86,14 @@ impl<B: HardwareBackend> DaemonController<B> {
         paths: DaemonPaths,
         on_battery: bool,
     ) -> Result<Self, LinvoltError> {
+        let mode = backend.access_mode();
+        let persist = mode == AccessMode::ReadWrite;
+
         // Capture baseline first before any profile writes can alter hardware state.
-        let baseline = load_or_capture_baseline(&paths, backend.as_ref())?;
-        let config = load_or_init_config(&paths)?;
+        let baseline_load = load_or_capture_baseline_for_daemon(&paths, backend.as_ref(), persist)?;
+        let baseline = baseline_load.baseline;
+        let msr_degraded = baseline_load.msr_degraded;
+        let config = load_or_init_config_with_persist(&paths, persist)?;
 
         let active_profile = if on_battery {
             config.battery_profile.clone()
@@ -105,13 +113,37 @@ impl<B: HardwareBackend> DaemonController<B> {
         let current_resolved = current_profile.resolve_with_baseline(&baseline);
 
         let stale_marker = check_stale_pending_apply(&paths)?;
-        let safe_mode = if stale_marker.is_some() {
+        let (safe_mode, profile_applied, startup_report) = if stale_marker.is_some() {
             // Leave hardware untouched and keep pending_apply on disk until explicit clear_safe_mode().
-            true
+            (true, false, None)
         } else {
-            write_pending_apply_synced(&paths, &active_profile)?;
-            apply_resolved_profile(backend.as_ref(), &current_resolved, false)?;
-            false
+            match mode {
+                AccessMode::ReadOnly => (false, false, None),
+                AccessMode::DryRun => {
+                    let report = apply_profile_inner(
+                        backend.as_ref(),
+                        &current_resolved,
+                        false,
+                        msr_degraded,
+                    )?;
+                    (false, true, Some(report))
+                }
+                AccessMode::ReadWrite => {
+                    write_pending_apply_synced(&paths, &active_profile)?;
+                    match apply_profile_inner(
+                        backend.as_ref(),
+                        &current_resolved,
+                        false,
+                        msr_degraded,
+                    ) {
+                        Ok(report) => (false, true, Some(report)),
+                        Err(err) => {
+                            let _ = clear_pending_apply(&paths);
+                            return Err(err);
+                        }
+                    }
+                }
+            }
         };
 
         Ok(Self {
@@ -125,8 +157,11 @@ impl<B: HardwareBackend> DaemonController<B> {
             current_allow_lock: false,
             dirty: false,
             safe_mode,
+            profile_applied,
+            msr_degraded,
+            startup_report,
             watchdog: None,
-            boot_guard_cleared: false,
+            boot_guard_cleared: mode != AccessMode::ReadWrite,
             power_meter: PowerMeter::new(),
         })
     }
@@ -149,6 +184,21 @@ impl<B: HardwareBackend> DaemonController<B> {
     /// Returns `true` if the daemon entered crash-guard Safe Mode at startup.
     pub fn is_safe_mode(&self) -> bool {
         self.safe_mode
+    }
+
+    /// Returns `true` if a profile has been actively applied during this daemon lifecycle.
+    pub fn is_profile_applied(&self) -> bool {
+        self.profile_applied
+    }
+
+    /// Returns `true` if MSR access is unavailable and the daemon is running in sysfs-only degraded mode.
+    pub fn is_msr_degraded(&self) -> bool {
+        self.msr_degraded
+    }
+
+    /// Returns the startup [`ApplyReport`] if a profile was applied/planned at bootstrap.
+    pub fn startup_report(&self) -> Option<&ApplyReport> {
+        self.startup_report.as_ref()
     }
 
     /// Returns `true` if a transient apply is awaiting confirmation before the watchdog expires.
@@ -231,12 +281,18 @@ impl<B: HardwareBackend> DaemonController<B> {
         };
 
         let resolved = profile.resolve_with_baseline(&self.baseline);
-        let report = apply_resolved_profile(self.backend.as_ref(), &resolved, allow_lock)?;
+        let report = apply_profile_inner(
+            self.backend.as_ref(),
+            &resolved,
+            allow_lock,
+            self.msr_degraded,
+        )?;
 
         self.current_profile = profile;
         self.current_resolved = resolved;
         self.current_allow_lock = allow_lock;
         self.dirty = true;
+        self.profile_applied = true;
 
         if with_watchdog && self.config.confirm_timeout_secs > 0 {
             self.watchdog = Some(WatchdogPending {
@@ -270,12 +326,18 @@ impl<B: HardwareBackend> DaemonController<B> {
 
         let pending = self.watchdog.take().expect("watchdog verified present");
         let resolved = pending.prev_profile.resolve_with_baseline(&self.baseline);
-        let _ = apply_resolved_profile(self.backend.as_ref(), &resolved, pending.prev_allow_lock)?;
+        let _ = apply_profile_inner(
+            self.backend.as_ref(),
+            &resolved,
+            pending.prev_allow_lock,
+            self.msr_degraded,
+        )?;
 
         self.current_profile = pending.prev_profile;
         self.current_resolved = resolved;
         self.current_allow_lock = pending.prev_allow_lock;
         self.dirty = pending.prev_dirty;
+        self.profile_applied = true;
 
         Ok(true)
     }
@@ -287,6 +349,7 @@ impl<B: HardwareBackend> DaemonController<B> {
     ) -> Result<bool, LinvoltError> {
         if self.safe_mode
             || self.boot_guard_cleared
+            || self.backend.access_mode() != AccessMode::ReadWrite
             || elapsed_uptime_secs < BOOT_GUARD_MIN_UPTIME_SECS
         {
             return Ok(false);
@@ -330,13 +393,15 @@ impl<B: HardwareBackend> DaemonController<B> {
             })?;
 
         let resolved = saved.resolve_with_baseline(&self.baseline);
-        let report = apply_resolved_profile(self.backend.as_ref(), &resolved, false)?;
+        let report =
+            apply_profile_inner(self.backend.as_ref(), &resolved, false, self.msr_degraded)?;
 
         self.watchdog = None;
         self.current_profile = saved;
         self.current_resolved = resolved;
         self.current_allow_lock = false;
         self.dirty = false;
+        self.profile_applied = true;
 
         Ok(report)
     }
@@ -357,7 +422,12 @@ impl<B: HardwareBackend> DaemonController<B> {
             .ok_or_else(|| LinvoltError::InvalidConfig(format!("unknown profile '{name}'")))?;
 
         let resolved = profile.resolve_with_baseline(&self.baseline);
-        let report = apply_resolved_profile(self.backend.as_ref(), &resolved, allow_lock)?;
+        let report = apply_profile_inner(
+            self.backend.as_ref(),
+            &resolved,
+            allow_lock,
+            self.msr_degraded,
+        )?;
 
         self.watchdog = None;
         self.active_profile = name.to_string();
@@ -365,6 +435,7 @@ impl<B: HardwareBackend> DaemonController<B> {
         self.current_resolved = resolved;
         self.current_allow_lock = allow_lock;
         self.dirty = false;
+        self.profile_applied = true;
 
         Ok(report)
     }
@@ -372,10 +443,18 @@ impl<B: HardwareBackend> DaemonController<B> {
     /// Re-applies the currently active resolved profile (for example after resume from sleep).
     pub fn reapply_active(&mut self) -> Result<ApplyReport, LinvoltError> {
         self.ensure_not_safe_mode()?;
-        apply_resolved_profile(
+        if !self.profile_applied {
+            return Ok(ApplyReport {
+                fivr: Vec::new(),
+                msr_plans: Vec::new(),
+                sysfs_plans: Vec::new(),
+            });
+        }
+        apply_profile_inner(
             self.backend.as_ref(),
             &self.current_resolved,
             self.current_allow_lock,
+            self.msr_degraded,
         )
     }
 
@@ -406,6 +485,52 @@ impl<B: HardwareBackend> DaemonController<B> {
         serde_json::to_string(&status)
             .map_err(|e| LinvoltError::Parse(format!("failed to serialize daemon status: {e}")))
     }
+}
+
+fn apply_profile_inner(
+    backend: &dyn HardwareBackend,
+    resolved: &ResolvedProfile,
+    allow_lock: bool,
+    msr_degraded: bool,
+) -> Result<ApplyReport, LinvoltError> {
+    if !msr_degraded {
+        return apply_resolved_profile(backend, resolved, allow_lock);
+    }
+
+    // Sysfs-only degraded mode: apply HWP and optional no_turbo without touching MSRs.
+    apply_hwp(backend, &resolved.hwp)?;
+
+    if let Some(turbo_disabled) = resolved.thermal.turbo_disabled {
+        let should_write = if resolved.thermal_is_baseline {
+            match backend.read_sysfs("devices/system/cpu/intel_pstate/no_turbo") {
+                Ok(raw) => (raw.trim() == "1") != turbo_disabled,
+                Err(_) => false,
+            }
+        } else {
+            true
+        };
+        if should_write {
+            let val = if turbo_disabled { "1" } else { "0" };
+            match backend.write_sysfs("devices/system/cpu/intel_pstate/no_turbo", val) {
+                Ok(_) => {}
+                Err(LinvoltError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    let (msr_plans, sysfs_plans) = if backend.access_mode() == AccessMode::DryRun {
+        backend.drain_dry_run_plans()
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    Ok(ApplyReport {
+        fivr: Vec::new(),
+        msr_plans,
+        sysfs_plans,
+    })
 }
 
 fn read_hardware_status(
@@ -855,5 +980,309 @@ mod tests {
                 .abs()
                 < 1.0
         );
+    }
+
+    #[test]
+    fn clear_safe_mode_does_not_arm_unapplied_profile_for_enforcer_or_resume() {
+        use linvolt_core::backend::{MsrWritePlan, SysfsWritePlan};
+        use linvolt_core::hwp::HwpConfig;
+        use std::sync::Mutex;
+
+        struct WriteTrackingBackend {
+            inner: MockBackend,
+            msr_writes: Mutex<Vec<(u32, u32, u64)>>,
+            sysfs_writes: Mutex<Vec<(String, String)>>,
+        }
+
+        impl WriteTrackingBackend {
+            fn new(inner: MockBackend) -> Self {
+                Self {
+                    inner,
+                    msr_writes: Mutex::new(Vec::new()),
+                    sysfs_writes: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn reset(&self) {
+                self.msr_writes.lock().unwrap().clear();
+                self.sysfs_writes.lock().unwrap().clear();
+            }
+
+            fn total_writes(&self) -> usize {
+                self.msr_writes.lock().unwrap().len() + self.sysfs_writes.lock().unwrap().len()
+            }
+        }
+
+        impl HardwareBackend for WriteTrackingBackend {
+            fn access_mode(&self) -> AccessMode {
+                self.inner.access_mode()
+            }
+            fn msr_access(&self) -> MsrAccess {
+                self.inner.msr_access()
+            }
+            fn read_msr(&self, cpu: u32, reg: u32) -> Result<u64, LinvoltError> {
+                self.inner.read_msr(cpu, reg)
+            }
+            fn write_msr(
+                &self,
+                cpu: u32,
+                reg: u32,
+                val: u64,
+                desc: &str,
+            ) -> Result<Option<MsrWritePlan>, LinvoltError> {
+                let res = self.inner.write_msr(cpu, reg, val, desc)?;
+                self.msr_writes.lock().unwrap().push((cpu, reg, val));
+                Ok(res)
+            }
+            fn read_sysfs(&self, rel_path: &str) -> Result<String, LinvoltError> {
+                self.inner.read_sysfs(rel_path)
+            }
+            fn write_sysfs(
+                &self,
+                rel_path: &str,
+                val: &str,
+            ) -> Result<Option<SysfsWritePlan>, LinvoltError> {
+                let res = self.inner.write_sysfs(rel_path, val)?;
+                self.sysfs_writes
+                    .lock()
+                    .unwrap()
+                    .push((rel_path.to_string(), val.to_string()));
+                Ok(res)
+            }
+            fn list_dir(&self, rel_path: &str) -> Result<Vec<String>, LinvoltError> {
+                self.inner.list_dir(rel_path)
+            }
+            fn drain_dry_run_plans(&self) -> (Vec<MsrWritePlan>, Vec<SysfsWritePlan>) {
+                self.inner.drain_dry_run_plans()
+            }
+        }
+
+        let dir = TempDirGuard::new("clear-safe-no-arm");
+        let paths = DaemonPaths::in_temp_dir(dir.path());
+        let mut cfg = Config::default_builtin();
+        cfg.ac_profile = "Performance".to_string();
+        cfg.enforce_interval_secs = 5;
+        save_config_atomic(&paths, &cfg).unwrap();
+        write_pending_apply_synced(&paths, "Performance").unwrap();
+
+        let backend = Arc::new(WriteTrackingBackend::new(MockBackend::new_i5_13450hx(
+            AccessMode::ReadWrite,
+        )));
+        let mut ctrl = DaemonController::bootstrap(Arc::clone(&backend), paths, false).unwrap();
+        assert!(ctrl.is_safe_mode());
+        assert!(!ctrl.is_profile_applied());
+
+        ctrl.clear_safe_mode().unwrap();
+        assert!(!ctrl.is_safe_mode());
+        assert!(!ctrl.is_profile_applied());
+        backend.reset();
+
+        // Simulate power drift/BIOS defaults — neither enforcer nor handle_resume may touch hardware!
+        assert_eq!(
+            crate::enforcer::reconcile_power_limits_once(&ctrl).unwrap(),
+            crate::enforcer::EnforceOutcome::SkippedDisabled
+        );
+        assert!(!crate::events::handle_resume(&mut ctrl).unwrap());
+        assert_eq!(backend.total_writes(), 0);
+        assert_eq!(
+            read_plane(backend.as_ref(), VoltagePlane::Core)
+                .unwrap()
+                .offset_mv,
+            0.0
+        );
+        assert!((read_tpl(backend.as_ref()).unwrap().pl1.watts - 55.0).abs() < 0.1);
+
+        // Once the user explicitly activates a profile (even a HWP-only edit, or set_profile), it becomes armed.
+        let mut hwp_only = ctrl.config().profiles["Balanced"].clone();
+        hwp_only.hwp = Some(HwpConfig {
+            epp: Some("balance_performance".to_string()),
+            p_core_freq: None,
+            e_core_freq: None,
+            global_freq: None,
+        });
+        ctrl.set_profile("Performance", false).unwrap();
+        assert!(ctrl.is_profile_applied());
+        assert!(crate::events::handle_resume(&mut ctrl).unwrap());
+        assert_eq!(
+            crate::enforcer::reconcile_power_limits_once(&ctrl).unwrap(),
+            crate::enforcer::EnforceOutcome::InSync
+        );
+    }
+
+    #[test]
+    fn read_only_and_dry_run_bootstrap_never_strand_pending_apply_and_skip_enforcer() {
+        // 1. ReadOnly: succeeds with empty temp dir, creates no files on disk, profile_applied = false.
+        {
+            let dir = TempDirGuard::new("bootstrap-ro");
+            let paths = DaemonPaths::in_temp_dir(dir.path());
+            let mock = Arc::new(MockBackend::new_i5_13450hx(AccessMode::ReadOnly));
+
+            let mut ctrl =
+                DaemonController::bootstrap(Arc::clone(&mock), paths.clone(), false).unwrap();
+            assert!(!ctrl.is_safe_mode());
+            assert!(!ctrl.is_profile_applied());
+            assert!(!paths.config_path.exists());
+            assert!(!paths.baseline_path.exists());
+            assert!(!paths.pending_apply_path.exists());
+            assert_eq!(
+                crate::enforcer::reconcile_power_limits_once(&ctrl).unwrap(),
+                crate::enforcer::EnforceOutcome::SkippedDisabled
+            );
+            assert!(!crate::events::handle_resume(&mut ctrl).unwrap());
+        }
+
+        // 2. DryRun: succeeds without pending_apply, captures startup MsrWritePlans, enforcer skips (zero leaked plans).
+        {
+            let dir = TempDirGuard::new("bootstrap-dry");
+            let paths = DaemonPaths::in_temp_dir(dir.path());
+            let mut cfg = Config::default_builtin();
+            cfg.ac_profile = "Performance".to_string();
+            save_config_atomic(&paths, &cfg).unwrap();
+
+            let mock = Arc::new(MockBackend::new_i5_13450hx(AccessMode::DryRun));
+            let ctrl =
+                DaemonController::bootstrap(Arc::clone(&mock), paths.clone(), false).unwrap();
+            assert!(!ctrl.is_safe_mode());
+            assert!(!paths.pending_apply_path.exists());
+            let report = ctrl
+                .startup_report()
+                .expect("dry-run bootstrap should retain startup ApplyReport");
+            assert!(!report.msr_plans.is_empty());
+            assert!(report.msr_plans.iter().any(|p| p.register == 0x150));
+            assert!(report.msr_plans.iter().any(|p| p.register == 0x610));
+
+            // Drain any leftover plans, then call enforcer -> must skip and leave queue empty.
+            let _ = mock.drain_dry_run_plans();
+            assert_eq!(
+                crate::enforcer::reconcile_power_limits_once(&ctrl).unwrap(),
+                crate::enforcer::EnforceOutcome::SkippedDisabled
+            );
+            let (msr_after, sysfs_after) = mock.drain_dry_run_plans();
+            assert!(msr_after.is_empty());
+            assert!(sysfs_after.is_empty());
+        }
+
+        // 3. ReadWrite prevalidation failure cleans up pending_apply before returning Err.
+        {
+            let dir = TempDirGuard::new("bootstrap-preval-err");
+            let paths = DaemonPaths::in_temp_dir(dir.path());
+            let mut cfg = Config::default_builtin();
+            cfg.profiles
+                .get_mut("Balanced")
+                .unwrap()
+                .hwp
+                .as_mut()
+                .unwrap()
+                .epp = Some("nonexistent_epp_mode".to_string());
+            save_config_atomic(&paths, &cfg).unwrap();
+
+            let mock = Arc::new(MockBackend::new_i5_13450hx(AccessMode::ReadWrite));
+            let err = match DaemonController::bootstrap(Arc::clone(&mock), paths.clone(), false) {
+                Ok(_) => panic!("invalid EPP should fail prevalidation"),
+                Err(err) => err,
+            };
+            assert!(matches!(err, LinvoltError::InvalidConfig(_)));
+            assert!(
+                !paths.pending_apply_path.exists(),
+                "pending_apply must be cleared on clean prevalidation Err"
+            );
+        }
+    }
+
+    #[test]
+    fn msr_unavailable_degraded_mode_boots_cleanly_and_populates_hwp_and_telemetry() {
+        use linvolt_core::backend::{MsrWritePlan, SysfsWritePlan};
+
+        struct MsrUnavailableBackend(MockBackend);
+
+        impl HardwareBackend for MsrUnavailableBackend {
+            fn access_mode(&self) -> AccessMode {
+                self.0.access_mode()
+            }
+            fn msr_access(&self) -> MsrAccess {
+                MsrAccess::MissingModule
+            }
+            fn read_msr(&self, _cpu: u32, _reg: u32) -> Result<u64, LinvoltError> {
+                Err(LinvoltError::MsrUnavailable(MsrAccess::MissingModule))
+            }
+            fn write_msr(
+                &self,
+                _cpu: u32,
+                _reg: u32,
+                _val: u64,
+                _desc: &str,
+            ) -> Result<Option<MsrWritePlan>, LinvoltError> {
+                Err(LinvoltError::MsrUnavailable(MsrAccess::MissingModule))
+            }
+            fn read_sysfs(&self, rel_path: &str) -> Result<String, LinvoltError> {
+                self.0.read_sysfs(rel_path)
+            }
+            fn write_sysfs(
+                &self,
+                rel_path: &str,
+                val: &str,
+            ) -> Result<Option<SysfsWritePlan>, LinvoltError> {
+                self.0.write_sysfs(rel_path, val)
+            }
+            fn list_dir(&self, rel_path: &str) -> Result<Vec<String>, LinvoltError> {
+                self.0.list_dir(rel_path)
+            }
+            fn drain_dry_run_plans(&self) -> (Vec<MsrWritePlan>, Vec<SysfsWritePlan>) {
+                self.0.drain_dry_run_plans()
+            }
+        }
+
+        let dir = TempDirGuard::new("msr-degraded");
+        let paths = DaemonPaths::in_temp_dir(dir.path());
+        let backend = Arc::new(MsrUnavailableBackend(MockBackend::new_i5_13450hx(
+            AccessMode::ReadWrite,
+        )));
+
+        let mut ctrl =
+            DaemonController::bootstrap(Arc::clone(&backend), paths.clone(), false).unwrap();
+        assert!(!ctrl.is_safe_mode());
+        assert!(ctrl.is_msr_degraded());
+        assert!(ctrl.is_profile_applied());
+        assert!(
+            !paths.baseline_path.exists(),
+            "degraded mode must not persist a fake baseline.json"
+        );
+
+        // Switching to Performance (which has FIVR + TPL + HWP) succeeds via sysfs-only degraded mode.
+        ctrl.set_profile("Performance", false).unwrap();
+        assert_eq!(ctrl.active_profile_name(), "Performance");
+
+        // Enforcer skips cleanly in degraded mode.
+        assert_eq!(
+            crate::enforcer::reconcile_power_limits_once(&ctrl).unwrap(),
+            crate::enforcer::EnforceOutcome::SkippedDisabled
+        );
+
+        let status: DaemonStatus = serde_json::from_str(&ctrl.status_json().unwrap()).unwrap();
+        assert_eq!(status.hardware.msr_access, MsrAccess::MissingModule);
+        assert!(status.hardware.fivr.is_none());
+        assert!(status.hardware.tpl.is_none());
+        assert!(status.hardware.thermal.is_none());
+        let hwp = status
+            .hardware
+            .hwp
+            .expect("HWP must be populated in degraded mode");
+        assert!(hwp.is_hybrid);
+        assert_eq!(hwp.domains[0].epp.as_deref(), Some("performance"));
+        assert!(!status.hardware.telemetry.core_temps_c.is_empty());
+        assert!(!status.hardware.telemetry.core_freqs_mhz.is_empty());
+    }
+
+    #[test]
+    fn bootstrap_enters_safe_mode_when_pending_apply_is_corrupted_or_empty() {
+        let dir = TempDirGuard::new("corrupted-pending-bootstrap");
+        let paths = DaemonPaths::in_temp_dir(dir.path());
+        std::fs::create_dir_all(paths.pending_apply_path.parent().unwrap()).unwrap();
+        std::fs::write(&paths.pending_apply_path, b"").unwrap();
+
+        let mock = Arc::new(MockBackend::new_i5_13450hx(AccessMode::ReadWrite));
+        let ctrl = DaemonController::bootstrap(Arc::clone(&mock), paths, false).unwrap();
+        assert!(ctrl.is_safe_mode());
+        assert!(!ctrl.is_profile_applied());
     }
 }
