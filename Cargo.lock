@@ -372,6 +372,8 @@ dependencies = [
 name = "linvoltd"
 version = "0.1.0"
 dependencies = [
+ "clap",
+ "futures-util",
  "linvolt-core",
  "serde",
  "serde_json",
