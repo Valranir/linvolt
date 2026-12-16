@@ -4,6 +4,7 @@ pub mod backend;
 pub mod error;
 pub mod fivr;
 pub mod hwp;
+pub mod telemetry;
 pub mod thermal;
 pub mod tpl;
 

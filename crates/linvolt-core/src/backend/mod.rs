@@ -1,5 +1,6 @@
 //! Hardware abstraction layer for MSR and sysfs access.
 
+pub mod linux;
 pub mod mock;
 
 use std::fmt;
