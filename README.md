@@ -119,28 +119,41 @@ devenv shell -- cargo build --release --workspace
 devenv shell -- cargo run -p linvolt-gui -- --mock
 ```
 
-#### NixOS Module (`nix/nixos-module.nix`)
+#### NixOS Flake & Module (`flake.nix` / `nix/nixos-module.nix`)
 
-Import [`nix/nixos-module.nix`](nix/nixos-module.nix) in your NixOS configuration and enable `services.linvolt`:
+Add `linvolt` to your NixOS system flake inputs and enable `services.linvolt`:
 
 ```nix
-{ pkgs, ... }:
+# flake.nix
 {
-  imports = [ ./nix/nixos-module.nix ];
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    linvolt.url = "github:<user>/linvolt";
+  };
 
-  services.linvolt = {
-    enable = true;
-    # package = ...; # Set to your built linvolt package
-    loadMsrModule = true;
-    enforceIntervalSecs = 5;
-    confirmTimeoutSecs = 15;
-    acProfile = "Balanced";
-    batteryProfile = "Battery";
+  outputs = { nixpkgs, linvolt, ... }: {
+    nixosConfigurations.<host> = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        linvolt.nixosModules.default
+        {
+          services.linvolt = {
+            enable = true;
+            mutableConfig = true; # Allow GUI/CLI `save` to persist `/etc/linvolt/config.toml`
+            loadMsrModule = true;
+            enforceIntervalSecs = 5;
+            confirmTimeoutSecs = 15;
+            acProfile = "Balanced";
+            batteryProfile = "Battery";
+          };
+        }
+      ];
+    };
   };
 }
 ```
 
-The module automatically loads the `msr` kernel module, enables Polkit and UPower, installs the D-Bus policy and desktop files, and configures the hardened `linvoltd` systemd service.
+If you prefer not to use flakes, you can import [`nix/nixos-module.nix`](nix/nixos-module.nix) directly and set `services.linvolt.package`. The module automatically loads the `msr` kernel module, enables Polkit and UPower, installs the D-Bus policy and desktop files, and configures the hardened `linvoltd` systemd service.
 
 ---
 
