@@ -3,6 +3,7 @@
 pub mod backend;
 pub mod error;
 pub mod fivr;
+pub mod tpl;
 
 /// Returns the crate version string.
 pub fn crate_version() -> &'static str {
