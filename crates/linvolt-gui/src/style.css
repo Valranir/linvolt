@@ -1,29 +1,9 @@
-/* Libadwaita-native stylesheet with semantic telemetry accents and badges */
+/* Libadwaita-native stylesheet with theme-adaptive semantic accents and badges */
 
 .telemetry-value {
   font-family: "Fira Code", monospace;
   font-variant-numeric: tabular-nums;
   font-weight: 700;
-}
-
-.metric-power {
-  color: #38BDF8;
-}
-
-.metric-temp {
-  color: #F97316;
-}
-
-.metric-healthy {
-  color: #22C55E;
-}
-
-.metric-warning {
-  color: #F59E0B;
-}
-
-.metric-danger {
-  color: #EF4444;
 }
 
 .status-pill {
@@ -33,8 +13,28 @@
   font-weight: 600;
   background-color: var(--card-bg-color);
   color: var(--window-fg-color);
-  border: 1px solid alpha(currentColor, 0.16);
+  border: 1px solid alpha(currentColor, 0.20);
   transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.metric-power {
+  color: var(--accent-color);
+}
+
+.metric-temp {
+  color: var(--warning-color);
+}
+
+.metric-healthy {
+  color: var(--success-color);
+}
+
+.metric-warning {
+  color: var(--warning-color);
+}
+
+.metric-danger {
+  color: var(--error-color);
 }
 
 .badge-active {
@@ -42,9 +42,9 @@
   border-radius: 9999px;
   font-size: 0.8em;
   font-weight: 700;
-  background-color: rgba(239, 68, 68, 0.16);
-  color: #EF4444;
-  border: 1px solid rgba(239, 68, 68, 0.45);
+  color: var(--error-color);
+  background-color: alpha(currentColor, 0.14);
+  border: 1px solid alpha(currentColor, 0.38);
   transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
 }
 
@@ -53,9 +53,9 @@
   border-radius: 9999px;
   font-size: 0.8em;
   font-weight: 700;
-  background-color: rgba(245, 158, 11, 0.16);
-  color: #F59E0B;
-  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: var(--warning-color);
+  background-color: alpha(currentColor, 0.14);
+  border: 1px solid alpha(currentColor, 0.38);
   transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
 }
 
@@ -66,7 +66,7 @@
   font-weight: 600;
   background-color: var(--card-bg-color);
   color: var(--window-fg-color);
-  border: 1px solid alpha(currentColor, 0.16);
+  border: 1px solid alpha(currentColor, 0.18);
   transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
 }
 
@@ -75,13 +75,13 @@
   border-radius: 9999px;
   font-size: 0.8em;
   font-weight: 700;
-  background-color: rgba(245, 158, 11, 0.18);
-  color: #F59E0B;
-  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: var(--warning-color);
+  background-color: alpha(currentColor, 0.16);
+  border: 1px solid alpha(currentColor, 0.40);
   transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
 }
 
 .banner-warning {
-  background-color: rgba(245, 158, 11, 0.14);
-  border-bottom: 1px solid rgba(245, 158, 11, 0.35);
+  background-color: alpha(var(--warning-color), 0.14);
+  border-bottom: 1px solid alpha(var(--warning-color), 0.35);
 }

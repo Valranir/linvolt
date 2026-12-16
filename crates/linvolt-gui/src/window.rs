@@ -13,6 +13,8 @@ use linvolt_core::config::Profile;
 
 use crate::client::{GuiClient, GuiSnapshot};
 use crate::views::dashboard::DashboardView;
+use crate::views::fivr::FivrView;
+use crate::views::tpl::TplView;
 use crate::STYLE_CSS;
 
 struct SidebarItem {
@@ -72,6 +74,11 @@ pub fn format_watchdog_title(remaining_secs: u64) -> String {
     format!("Confirm new settings — reverting in {remaining_secs}s")
 }
 
+/// Returns `true` when a `fetch_snapshot()` failure should emit a toast notification.
+pub fn should_emit_disconnect_toast(was_disconnected: bool, force_toast: bool) -> bool {
+    !was_disconnected || force_toast
+}
+
 /// Shared UI controller state used by `window.rs` and child views.
 #[derive(Clone)]
 struct WindowController {
@@ -79,6 +86,7 @@ struct WindowController {
     draft_profile: Rc<RefCell<Profile>>,
     last_active_profile: Rc<RefCell<String>>,
     last_dirty: Rc<Cell<bool>>,
+    disconnected: Rc<Cell<bool>>,
     is_syncing_dropdown: Rc<Cell<bool>>,
     profile_list_model: gtk4::StringList,
     profile_dropdown: gtk4::DropDown,
@@ -94,6 +102,8 @@ struct WindowController {
     watchdog_banner: adw::Banner,
     toast_overlay: adw::ToastOverlay,
     dashboard_view: DashboardView,
+    fivr_view: FivrView,
+    tpl_view: TplView,
 }
 
 impl WindowController {
@@ -123,10 +133,15 @@ impl WindowController {
                 .cloned()
                 .unwrap_or_default();
             *self.draft_profile.borrow_mut() = next_draft;
+            let draft_ref = self.draft_profile.borrow();
+            self.fivr_view.sync_from_draft(&draft_ref);
+            self.tpl_view.sync_from_draft(&draft_ref, snap.tpl.as_ref());
         }
         *self.last_active_profile.borrow_mut() = snap.active_profile.clone();
         self.last_dirty.set(snap.dirty);
 
+        self.fivr_view.update(snap);
+        self.tpl_view.update(snap);
         self.sync_profile_dropdown(snap);
         self.sync_status_pill(snap);
 
@@ -199,22 +214,29 @@ impl WindowController {
         self.status_pill.add_css_class(accent);
     }
 
-    fn refresh(&self, push_chart_sample: bool, force_reset_draft: bool) {
+    fn refresh(&self, push_chart_sample: bool, force_reset_draft: bool, force_error_toast: bool) {
         match self.client.fetch_snapshot() {
-            Ok(snap) => self.sync_from_snapshot(&snap, push_chart_sample, force_reset_draft),
+            Ok(snap) => {
+                self.disconnected.set(false);
+                self.sync_from_snapshot(&snap, push_chart_sample, force_reset_draft);
+            }
             Err(err) => {
+                let was_disconnected = self.disconnected.replace(true);
                 self.dashboard_view.show_disconnected(&err);
-                self.show_toast(&err);
+                if should_emit_disconnect_toast(was_disconnected, force_error_toast) {
+                    self.show_toast(&err);
+                }
             }
         }
     }
 
     fn trigger_apply(&self) {
         let draft = self.draft_profile.borrow().clone();
-        match self.client.apply_profile(&draft, false, true) {
+        let allow_lock = draft.tpl.as_ref().is_some_and(|t| t.allow_lock);
+        match self.client.apply_profile(&draft, allow_lock, true) {
             Ok(_) => {
                 self.show_toast("Applied tuning settings (confirm within timeout)");
-                self.refresh(false, false);
+                self.refresh(false, false, true);
             }
             Err(err) => self.show_toast(&err),
         }
@@ -224,7 +246,7 @@ impl WindowController {
         match self.client.save_active_profile() {
             Ok(()) => {
                 self.show_toast("Saved active profile settings");
-                self.refresh(false, true);
+                self.refresh(false, true, true);
             }
             Err(err) => self.show_toast(&err),
         }
@@ -234,7 +256,7 @@ impl WindowController {
         match self.client.revert() {
             Ok(()) => {
                 self.show_toast("Reverted to saved profile");
-                self.refresh(false, true);
+                self.refresh(false, true, true);
             }
             Err(err) => self.show_toast(&err),
         }
@@ -258,6 +280,7 @@ pub fn build_main_window(
         .as_ref()
         .and_then(|s| s.config.profiles.get(&s.active_profile).cloned())
         .unwrap_or_default();
+    let draft_profile = Rc::new(RefCell::new(initial_draft));
 
     // Sidebar list & navigation stack
     let stack = gtk4::Stack::builder()
@@ -376,31 +399,19 @@ pub fn build_main_window(
                 match ctrl.client.clear_limit_reasons() {
                     Ok(()) => {
                         ctrl.show_toast("Cleared latched throttling flags");
-                        ctrl.refresh(false, false);
+                        ctrl.refresh(false, false, true);
                     }
                     Err(err) => ctrl.show_toast(&err),
                 }
             }
         })
     };
+    let fivr_view = FivrView::new(Rc::clone(&draft_profile));
+    let tpl_view = TplView::new(Rc::clone(&draft_profile));
 
     stack.add_named(dashboard_view.widget(), Some("dashboard"));
-    stack.add_named(
-        &build_placeholder_page(
-            "applications-engineering-symbolic",
-            "Voltage (FIVR)",
-            "Per-plane undervolt offsets (-250 mV to 0 mV) will be configured here.",
-        ),
-        Some("voltage"),
-    );
-    stack.add_named(
-        &build_placeholder_page(
-            "battery-full-charged-symbolic",
-            "Power (TPL)",
-            "Package PL1/PL2 power limits, tau windows, and MMIO synchronization will be configured here.",
-        ),
-        Some("power"),
-    );
+    stack.add_named(fivr_view.widget(), Some("voltage"));
+    stack.add_named(tpl_view.widget(), Some("power"));
     stack.add_named(
         &build_placeholder_page(
             "preferences-system-symbolic",
@@ -474,11 +485,12 @@ pub fn build_main_window(
 
     let controller = WindowController {
         client,
-        draft_profile: Rc::new(RefCell::new(initial_draft)),
+        draft_profile,
         last_active_profile: Rc::new(RefCell::new(initial_active)),
         last_dirty: Rc::new(Cell::new(
             initial_snapshot.as_ref().map(|s| s.dirty).unwrap_or(false),
         )),
+        disconnected: Rc::new(Cell::new(initial_fetch.is_err())),
         is_syncing_dropdown: Rc::new(Cell::new(false)),
         profile_list_model,
         profile_dropdown,
@@ -494,6 +506,8 @@ pub fn build_main_window(
         watchdog_banner,
         toast_overlay,
         dashboard_view,
+        fivr_view,
+        tpl_view,
     };
     *controller_slot.borrow_mut() = Some(controller.clone());
 
@@ -588,11 +602,11 @@ pub fn build_main_window(
                 match ctrl.client.set_profile(&profile_name, false) {
                     Ok(_) => {
                         ctrl.show_toast(&format!("Switched to profile '{profile_name}'"));
-                        ctrl.refresh(false, true);
+                        ctrl.refresh(false, true, true);
                     }
                     Err(err) => {
                         ctrl.show_toast(&err);
-                        ctrl.refresh(false, false);
+                        ctrl.refresh(false, false, true);
                     }
                 }
             });
@@ -630,7 +644,7 @@ pub fn build_main_window(
             .connect_button_clicked(move |_| match ctrl.client.clear_safe_mode() {
                 Ok(()) => {
                     ctrl.show_toast("Safe Mode cleared");
-                    ctrl.refresh(false, true);
+                    ctrl.refresh(false, true, true);
                 }
                 Err(err) => ctrl.show_toast(&err),
             });
@@ -644,7 +658,7 @@ pub fn build_main_window(
             .connect_button_clicked(move |_| match ctrl.client.confirm_apply() {
                 Ok(()) => {
                     ctrl.show_toast("Confirmed new settings");
-                    ctrl.refresh(false, false);
+                    ctrl.refresh(false, false, true);
                 }
                 Err(err) => ctrl.show_toast(&err),
             });
@@ -656,7 +670,7 @@ pub fn build_main_window(
         revert_now_btn.connect_clicked(move |_| match ctrl.client.revert() {
             Ok(()) => {
                 ctrl.show_toast("Reverted unconfirmed settings");
-                ctrl.refresh(false, true);
+                ctrl.refresh(false, true, true);
             }
             Err(err) => ctrl.show_toast(&err),
         });
@@ -674,7 +688,7 @@ pub fn build_main_window(
                 return glib::ControlFlow::Continue;
             }
             let _ = ctrl.client.tick();
-            ctrl.refresh(true, false);
+            ctrl.refresh(true, false, false);
             glib::ControlFlow::Continue
         });
     }
@@ -750,5 +764,15 @@ mod tests {
             format_watchdog_title(12),
             "Confirm new settings — reverting in 12s"
         );
+    }
+
+    #[test]
+    fn should_emit_disconnect_toast_prevents_poll_spam() {
+        // Connected -> disconnected transition emits once
+        assert!(should_emit_disconnect_toast(false, false));
+        // Repeated polling while disconnected suppresses toast
+        assert!(!should_emit_disconnect_toast(true, false));
+        // Explicit user action forces toast even when already disconnected
+        assert!(should_emit_disconnect_toast(true, true));
     }
 }
