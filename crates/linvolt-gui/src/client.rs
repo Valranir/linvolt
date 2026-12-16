@@ -8,11 +8,15 @@ use linvolt_core::apply_resolved_profile;
 use linvolt_core::backend::mock::MockBackend;
 use linvolt_core::backend::{AccessMode, HardwareBackend, MsrAccess};
 use linvolt_core::config::{ApplyReport, Config, HardwareBaseline, Profile};
-use linvolt_core::fivr::{read_plane, PlaneReading, VoltagePlane};
-use linvolt_core::hwp::{read_hwp, HwpState};
+use linvolt_core::fivr::{
+    encode_offset_mv, read_plane, PlaneReading, VoltagePlane, MAX_OFFSET_MV, MIN_OFFSET_MV,
+};
+use linvolt_core::hwp::{read_hwp, CoreDomain, FreqBounds, HwpConfig, HwpState};
 use linvolt_core::telemetry::{clear_latched_limit_reasons, PowerMeter, TelemetrySnapshot};
-use linvolt_core::thermal::{read_thermal, ThermalState};
-use linvolt_core::tpl::{read_tpl, TplState};
+use linvolt_core::thermal::{read_thermal, ThermalConfig, ThermalState, MAX_PROCHOT_OFFSET_C};
+use linvolt_core::tpl::{
+    read_tpl, PowerLimit, TplConfig, TplState, MAX_POWER_WATTS, MIN_POWER_WATTS,
+};
 use serde::{Deserialize, Serialize};
 
 /// Complete UI state snapshot matching `linvoltd` status plus profile configuration.
@@ -503,6 +507,120 @@ fn wrap_dbus_err(action: &str, err: zbus::Error) -> String {
     format!("linvoltd D-Bus {action} failed: {err}")
 }
 
+fn clamp_fivr_mv(mv: f64) -> f64 {
+    if !mv.is_finite() {
+        return MAX_OFFSET_MV;
+    }
+    let clamped = mv.clamp(MIN_OFFSET_MV, MAX_OFFSET_MV);
+    if clamped == 0.0 {
+        0.0
+    } else {
+        clamped
+    }
+}
+
+fn clamp_power_limit(limit: &PowerLimit) -> PowerLimit {
+    PowerLimit {
+        watts: if limit.watts.is_finite() {
+            limit.watts.clamp(MIN_POWER_WATTS, MAX_POWER_WATTS)
+        } else {
+            MIN_POWER_WATTS
+        },
+        tau_secs: if limit.tau_secs.is_finite() && limit.tau_secs > 0.0 {
+            limit.tau_secs
+        } else {
+            1.0
+        },
+        enabled: limit.enabled,
+        clamped: limit.clamped,
+    }
+}
+
+fn hydrate_active_profile_from_status(status: &DaemonStatusView, profiles: &[String]) -> Config {
+    let mut config = Config::default_builtin();
+    config.profiles.retain(|k, _| profiles.contains(k));
+    for name in profiles {
+        config.profiles.entry(name.clone()).or_default();
+    }
+
+    let mut hydrated = Profile::default();
+
+    if let Some(ref readings) = status.hardware.fivr {
+        for reading in readings {
+            hydrated
+                .fivr
+                .insert(reading.plane, clamp_fivr_mv(reading.offset_mv));
+        }
+    }
+
+    if let Some(ref tpl) = status.hardware.tpl {
+        hydrated.tpl = Some(TplConfig {
+            pl1: Some(clamp_power_limit(&tpl.pl1)),
+            pl2: Some(clamp_power_limit(&tpl.pl2)),
+            sync_mmio: tpl.mmio_pl1_w.is_some() || tpl.mmio_pl2_w.is_some(),
+            allow_lock: false,
+        });
+    }
+
+    if let Some(ref thermal) = status.hardware.thermal {
+        hydrated.thermal = Some(ThermalConfig {
+            bd_prochot_enabled: Some(thermal.bd_prochot_enabled),
+            prochot_offset_c: Some(thermal.prochot_offset_c.min(MAX_PROCHOT_OFFSET_C)),
+            turbo_disabled: Some(thermal.turbo_disabled),
+        });
+    }
+
+    if let Some(ref hwp) = status.hardware.hwp {
+        let epp = hwp.domains.first().and_then(|d| d.epp.clone());
+        let domain_bounds = |target: CoreDomain| -> Option<FreqBounds> {
+            let dom = hwp
+                .domains
+                .iter()
+                .find(|d| d.domain == target)
+                .or_else(|| {
+                    if target == CoreDomain::Unified {
+                        hwp.domains.first()
+                    } else {
+                        None
+                    }
+                })?;
+            let lo = dom.hw_min_mhz.min(dom.hw_max_mhz);
+            let hi = dom.hw_min_mhz.max(dom.hw_max_mhz);
+            let min_mhz = dom.scaling_min_mhz.clamp(lo, hi);
+            let max_mhz = dom.scaling_max_mhz.clamp(lo, hi).max(min_mhz);
+            Some(FreqBounds { min_mhz, max_mhz })
+        };
+
+        hydrated.hwp = Some(if hwp.is_hybrid {
+            HwpConfig {
+                epp,
+                p_core_freq: domain_bounds(CoreDomain::PCore),
+                e_core_freq: domain_bounds(CoreDomain::ECore),
+                global_freq: None,
+            }
+        } else {
+            HwpConfig {
+                epp,
+                p_core_freq: None,
+                e_core_freq: None,
+                global_freq: domain_bounds(CoreDomain::Unified),
+            }
+        });
+    }
+
+    config
+        .profiles
+        .insert(status.active_profile.clone(), hydrated);
+    config
+}
+
+fn validate_profile_before_dbus(profile: &Profile) -> Result<(), String> {
+    for (&plane, &mv) in &profile.fivr {
+        encode_offset_mv(mv).map_err(|e| format!("invalid FIVR offset for {plane}: {e}"))?;
+    }
+    Ok(())
+}
+
 impl GuiClient for DbusGuiClient {
     fn fetch_snapshot(&self) -> Result<GuiSnapshot, String> {
         let status_raw = self
@@ -518,10 +636,7 @@ impl GuiClient for DbusGuiClient {
             .map_err(|e| wrap_dbus_err("ListProfiles", e))?;
         profiles.sort();
 
-        let mut config = Config::default_builtin();
-        for name in &profiles {
-            config.profiles.entry(name.clone()).or_default();
-        }
+        let config = hydrate_active_profile_from_status(&status, &profiles);
 
         let fivr_note = if status.hardware.notes.is_empty() {
             None
@@ -572,6 +687,7 @@ impl GuiClient for DbusGuiClient {
         allow_lock: bool,
         with_watchdog: bool,
     ) -> Result<ApplyReport, String> {
+        validate_profile_before_dbus(profile)?;
         let profile_json = serde_json::to_string(profile)
             .map_err(|e| format!("failed to serialize Profile JSON: {e}"))?;
         let report_raw = self
@@ -832,5 +948,174 @@ mod tests {
         assert_eq!(parsed.hardware.msr_access, MsrAccess::Available);
         assert_eq!(parsed.hardware.telemetry.package_power_w, Some(42.5));
         assert_eq!(parsed.hardware.notes, vec!["FIVR nominal".to_string()]);
+    }
+
+    #[test]
+    fn hydrate_active_profile_from_status_populates_custom_and_edited_profiles_and_drops_deleted() {
+        use linvolt_core::hwp::DomainState;
+
+        let make_status = |active_profile: &str, core_mv: f64, pl1_w: f64| DaemonStatusView {
+            safe_mode: false,
+            active_profile: active_profile.to_string(),
+            dirty: true,
+            watchdog: WatchdogStatusView {
+                active: false,
+                remaining_secs: 0,
+            },
+            hardware: HardwareStatusView {
+                access_mode: AccessMode::ReadWrite,
+                msr_access: MsrAccess::Available,
+                fivr: Some(vec![
+                    PlaneReading {
+                        plane: VoltagePlane::Core,
+                        offset_mv: core_mv,
+                    },
+                    PlaneReading {
+                        plane: VoltagePlane::Cache,
+                        offset_mv: -45.0,
+                    },
+                    PlaneReading {
+                        plane: VoltagePlane::Gpu,
+                        offset_mv: 12.0, // clamped to 0.0
+                    },
+                ]),
+                tpl: Some(TplState {
+                    pl1: PowerLimit {
+                        watts: pl1_w,
+                        tau_secs: 28.0,
+                        enabled: true,
+                        clamped: true,
+                    },
+                    pl2: PowerLimit {
+                        watts: 450.0, // clamped to MAX_POWER_WATTS (300.0)
+                        tau_secs: 0.00244,
+                        enabled: true,
+                        clamped: false,
+                    },
+                    locked: true,
+                    mmio_pl1_w: Some(55.0),
+                    mmio_pl2_w: None,
+                }),
+                thermal: Some(ThermalState {
+                    bd_prochot_enabled: false,
+                    tjmax_c: 100,
+                    prochot_offset_c: 8,
+                    turbo_disabled: true,
+                }),
+                hwp: Some(HwpState {
+                    is_hybrid: true,
+                    domains: vec![
+                        DomainState {
+                            domain: CoreDomain::PCore,
+                            policies: vec![0, 1],
+                            hw_min_mhz: 800,
+                            hw_max_mhz: 4600,
+                            scaling_min_mhz: 1200,
+                            scaling_max_mhz: 4200,
+                            epp: Some("performance".to_string()),
+                            available_epp: vec![
+                                "performance".to_string(),
+                                "balance_performance".to_string(),
+                            ],
+                        },
+                        DomainState {
+                            domain: CoreDomain::ECore,
+                            policies: vec![2, 3],
+                            hw_min_mhz: 800,
+                            hw_max_mhz: 3400,
+                            scaling_min_mhz: 800,
+                            scaling_max_mhz: 3000,
+                            epp: Some("performance".to_string()),
+                            available_epp: vec![
+                                "performance".to_string(),
+                                "balance_performance".to_string(),
+                            ],
+                        },
+                    ],
+                }),
+                telemetry: TelemetrySnapshot {
+                    package_power_w: Some(42.0),
+                    package_temp_c: Some(64.0),
+                    core_temps_c: vec![60.0],
+                    core_freqs_mhz: vec![3600],
+                    limit_reasons: None,
+                },
+                notes: vec![],
+            },
+        };
+
+        // 1. Custom profile ("CustomGaming") with built-in "Battery" deleted from list_profiles()
+        let profiles = vec![
+            "CustomGaming".to_string(),
+            "Default".to_string(),
+            "Performance".to_string(),
+        ];
+        let cfg1 = hydrate_active_profile_from_status(
+            &make_status("CustomGaming", -85.0, 95.0),
+            &profiles,
+        );
+        assert!(!cfg1.profiles.contains_key("Battery"));
+        assert!(!cfg1.profiles.contains_key("Balanced"));
+        assert!(cfg1.profiles.contains_key("Default"));
+
+        let custom = &cfg1.profiles["CustomGaming"];
+        assert_eq!(custom.fivr.get(&VoltagePlane::Core).copied(), Some(-85.0));
+        assert_eq!(custom.fivr.get(&VoltagePlane::Cache).copied(), Some(-45.0));
+        assert_eq!(custom.fivr.get(&VoltagePlane::Gpu).copied(), Some(0.0));
+
+        let tpl = custom.tpl.as_ref().unwrap();
+        assert_eq!(tpl.pl1.as_ref().unwrap().watts, 95.0);
+        assert_eq!(tpl.pl2.as_ref().unwrap().watts, MAX_POWER_WATTS);
+        assert!(tpl.sync_mmio);
+        assert!(!tpl.allow_lock);
+
+        let thermal = custom.thermal.as_ref().unwrap();
+        assert_eq!(thermal.bd_prochot_enabled, Some(false));
+        assert_eq!(thermal.prochot_offset_c, Some(8));
+        assert_eq!(thermal.turbo_disabled, Some(true));
+
+        let hwp = custom.hwp.as_ref().unwrap();
+        assert_eq!(hwp.epp.as_deref(), Some("performance"));
+        assert_eq!(
+            hwp.p_core_freq,
+            Some(FreqBounds {
+                min_mhz: 1200,
+                max_mhz: 4200
+            })
+        );
+        assert_eq!(
+            hwp.e_core_freq,
+            Some(FreqBounds {
+                min_mhz: 800,
+                max_mhz: 3000
+            })
+        );
+        assert_eq!(hwp.global_freq, None);
+
+        // 2. Edited built-in "Performance" profile reflects live hardware instead of static defaults
+        let cfg2 =
+            hydrate_active_profile_from_status(&make_status("Performance", -90.0, 2.0), &profiles);
+        let perf = &cfg2.profiles["Performance"];
+        assert_eq!(perf.fivr.get(&VoltagePlane::Core).copied(), Some(-90.0));
+        assert_eq!(
+            perf.tpl.as_ref().unwrap().pl1.as_ref().unwrap().watts,
+            MIN_POWER_WATTS
+        );
+    }
+
+    #[test]
+    fn dbus_client_validation_rejects_positive_fivr_offset_before_serialization() {
+        let mut profile = Profile::default();
+        profile.fivr.insert(VoltagePlane::Core, 10.0);
+        let err = validate_profile_before_dbus(&profile).unwrap_err();
+        assert!(
+            err.to_lowercase().contains("fivr") || err.to_lowercase().contains("safety"),
+            "unexpected validation error: {err}"
+        );
+
+        let mut valid = Profile::default();
+        valid.fivr.insert(VoltagePlane::Core, -50.0);
+        valid.fivr.insert(VoltagePlane::Gpu, 0.0);
+        assert!(validate_profile_before_dbus(&valid).is_ok());
     }
 }

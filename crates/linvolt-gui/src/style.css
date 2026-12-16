@@ -11,30 +11,30 @@
   border-radius: 9999px;
   font-size: 0.85em;
   font-weight: 600;
-  background-color: var(--card-bg-color);
-  color: var(--window-fg-color);
-  border: 1px solid alpha(currentColor, 0.20);
+  background-color: @card_bg_color;
+  color: @window_fg_color;
+  border: 1px solid alpha(@window_fg_color, 0.20);
   transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
 }
 
 .metric-power {
-  color: var(--accent-color);
+  color: @accent_color;
 }
 
 .metric-temp {
-  color: var(--warning-color);
+  color: @warning_color;
 }
 
 .metric-healthy {
-  color: var(--success-color);
+  color: @success_color;
 }
 
 .metric-warning {
-  color: var(--warning-color);
+  color: @warning_color;
 }
 
 .metric-danger {
-  color: var(--error-color);
+  color: @error_color;
 }
 
 .badge-active {
@@ -42,9 +42,9 @@
   border-radius: 9999px;
   font-size: 0.8em;
   font-weight: 700;
-  color: var(--error-color);
-  background-color: alpha(currentColor, 0.14);
-  border: 1px solid alpha(currentColor, 0.38);
+  color: @error_color;
+  background-color: alpha(@error_color, 0.14);
+  border: 1px solid alpha(@error_color, 0.38);
   transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
 }
 
@@ -53,9 +53,9 @@
   border-radius: 9999px;
   font-size: 0.8em;
   font-weight: 700;
-  color: var(--warning-color);
-  background-color: alpha(currentColor, 0.14);
-  border: 1px solid alpha(currentColor, 0.38);
+  color: @warning_color;
+  background-color: alpha(@warning_color, 0.14);
+  border: 1px solid alpha(@warning_color, 0.38);
   transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
 }
 
@@ -64,9 +64,9 @@
   border-radius: 9999px;
   font-size: 0.8em;
   font-weight: 600;
-  background-color: var(--card-bg-color);
-  color: var(--window-fg-color);
-  border: 1px solid alpha(currentColor, 0.18);
+  background-color: @card_bg_color;
+  color: @window_fg_color;
+  border: 1px solid alpha(@window_fg_color, 0.18);
   transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
 }
 
@@ -75,9 +75,9 @@
   border-radius: 9999px;
   font-size: 0.8em;
   font-weight: 700;
-  color: var(--success-color);
-  background-color: alpha(currentColor, 0.14);
-  border: 1px solid alpha(currentColor, 0.38);
+  color: @success_color;
+  background-color: alpha(@success_color, 0.14);
+  border: 1px solid alpha(@success_color, 0.38);
   transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
 }
 
@@ -86,13 +86,13 @@
   border-radius: 9999px;
   font-size: 0.8em;
   font-weight: 700;
-  color: var(--warning-color);
-  background-color: alpha(currentColor, 0.16);
-  border: 1px solid alpha(currentColor, 0.40);
+  color: @warning_color;
+  background-color: alpha(@warning_color, 0.16);
+  border: 1px solid alpha(@warning_color, 0.40);
   transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
 }
 
 .banner-warning {
-  background-color: alpha(var(--warning-color), 0.14);
-  border-bottom: 1px solid alpha(var(--warning-color), 0.35);
+  background-color: alpha(@warning_color, 0.14);
+  border-bottom: 1px solid alpha(@warning_color, 0.35);
 }

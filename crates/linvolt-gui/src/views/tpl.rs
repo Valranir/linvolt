@@ -66,6 +66,23 @@ fn default_pl2() -> PowerLimit {
     }
 }
 
+fn clamp_power_limit_from_hw(limit: &PowerLimit) -> PowerLimit {
+    PowerLimit {
+        watts: if limit.watts.is_finite() {
+            limit.watts.clamp(MIN_POWER_WATTS, MAX_POWER_WATTS)
+        } else {
+            MIN_POWER_WATTS
+        },
+        tau_secs: if limit.tau_secs.is_finite() {
+            limit.tau_secs.clamp(MIN_TAU_SECS, MAX_TAU_SECS)
+        } else {
+            1.0
+        },
+        enabled: limit.enabled,
+        clamped: limit.clamped,
+    }
+}
+
 /// Ensures `profile.tpl` (and its `pl1`/`pl2` entries) are populated from `fallback` before mutation.
 pub fn ensure_tpl_mut<'a>(
     profile: &'a mut Profile,
@@ -73,8 +90,8 @@ pub fn ensure_tpl_mut<'a>(
 ) -> &'a mut TplConfig {
     let cfg = profile.tpl.get_or_insert_with(|| match fallback {
         Some(hw) => TplConfig {
-            pl1: Some(hw.pl1.clone()),
-            pl2: Some(hw.pl2.clone()),
+            pl1: Some(clamp_power_limit_from_hw(&hw.pl1)),
+            pl2: Some(clamp_power_limit_from_hw(&hw.pl2)),
             sync_mmio: hw.mmio_pl1_w.is_some() || hw.mmio_pl2_w.is_some(),
             allow_lock: false,
         },
@@ -88,14 +105,14 @@ pub fn ensure_tpl_mut<'a>(
     if cfg.pl1.is_none() {
         cfg.pl1 = Some(
             fallback
-                .map(|hw| hw.pl1.clone())
+                .map(|hw| clamp_power_limit_from_hw(&hw.pl1))
                 .unwrap_or_else(default_pl1),
         );
     }
     if cfg.pl2.is_none() {
         cfg.pl2 = Some(
             fallback
-                .map(|hw| hw.pl2.clone())
+                .map(|hw| clamp_power_limit_from_hw(&hw.pl2))
                 .unwrap_or_else(default_pl2),
         );
     }
@@ -104,10 +121,10 @@ pub fn ensure_tpl_mut<'a>(
 
 fn resolve_display_tpl(profile: &Profile, fallback: Option<&TplState>) -> TplConfig {
     let base_pl1 = fallback
-        .map(|hw| hw.pl1.clone())
+        .map(|hw| clamp_power_limit_from_hw(&hw.pl1))
         .unwrap_or_else(default_pl1);
     let base_pl2 = fallback
-        .map(|hw| hw.pl2.clone())
+        .map(|hw| clamp_power_limit_from_hw(&hw.pl2))
         .unwrap_or_else(default_pl2);
     let base_sync = fallback
         .map(|hw| hw.mmio_pl1_w.is_some() || hw.mmio_pl2_w.is_some())
@@ -170,6 +187,7 @@ fn update_compare_row(
 pub struct TplView {
     root: gtk4::ScrolledWindow,
     draft_profile: Rc<RefCell<Profile>>,
+    on_draft_changed: Rc<dyn Fn()>,
     last_hw_tpl: Rc<RefCell<Option<TplState>>>,
     updating: Rc<Cell<bool>>,
     locked_banner: adw::Banner,
@@ -192,7 +210,8 @@ pub struct TplView {
 
 impl TplView {
     /// Builds the TPL Power Limit & MMIO view bound to `draft_profile`.
-    pub fn new(draft_profile: Rc<RefCell<Profile>>) -> Self {
+    pub fn new(draft_profile: Rc<RefCell<Profile>>, on_draft_changed: impl Fn() + 'static) -> Self {
+        let on_draft_changed: Rc<dyn Fn()> = Rc::new(on_draft_changed);
         let last_hw_tpl = Rc::new(RefCell::new(None));
         let updating = Rc::new(Cell::new(false));
 
@@ -237,6 +256,7 @@ impl TplView {
             "PL1 Time Window (τ)",
             "Sustained averaging window in seconds (0.001 – 128.0 s)",
             28.0,
+            0.5,
         );
         let pl1_clamped = adw::SwitchRow::builder()
             .title("Clamp PL1")
@@ -270,6 +290,7 @@ impl TplView {
             "PL2 Time Window (τ)",
             "Short-burst averaging window in seconds (0.001 – 128.0 s)",
             0.002,
+            0.01,
         );
         let pl2_clamped = adw::SwitchRow::builder()
             .title("Clamp PL2")
@@ -355,6 +376,7 @@ impl TplView {
         let view = Self {
             root,
             draft_profile,
+            on_draft_changed,
             last_hw_tpl,
             updating,
             locked_banner,
@@ -400,15 +422,19 @@ impl TplView {
         {
             let updating = Rc::clone(&self.updating);
             let draft = Rc::clone(&self.draft_profile);
+            let on_changed = Rc::clone(&self.on_draft_changed);
             let hw = Rc::clone(&self.last_hw_tpl);
             self.sync_mmio.connect_active_notify(move |sw| {
                 if updating.get() {
                     return;
                 }
-                let mut guard = draft.borrow_mut();
-                let hw_ref = hw.borrow();
-                let tpl = ensure_tpl_mut(&mut guard, hw_ref.as_ref());
-                tpl.sync_mmio = sw.is_active();
+                {
+                    let mut guard = draft.borrow_mut();
+                    let hw_ref = hw.borrow();
+                    let tpl = ensure_tpl_mut(&mut guard, hw_ref.as_ref());
+                    tpl.sync_mmio = sw.is_active();
+                }
+                on_changed();
             });
         }
 
@@ -416,6 +442,7 @@ impl TplView {
         {
             let updating = Rc::clone(&self.updating);
             let draft = Rc::clone(&self.draft_profile);
+            let on_changed = Rc::clone(&self.on_draft_changed);
             let hw = Rc::clone(&self.last_hw_tpl);
             self.allow_lock_row.connect_active_notify(move |sw| {
                 if updating.get() {
@@ -425,6 +452,7 @@ impl TplView {
                     if let Some(tpl) = draft.borrow_mut().tpl.as_mut() {
                         tpl.allow_lock = false;
                     }
+                    on_changed();
                     return;
                 }
 
@@ -442,14 +470,17 @@ impl TplView {
 
                 let updating_cb = Rc::clone(&updating);
                 let draft_cb = Rc::clone(&draft);
+                let on_changed_cb = Rc::clone(&on_changed);
                 let hw_cb = Rc::clone(&hw);
                 let sw_cb = sw.clone();
                 dialog.connect_response(None, move |_, response| {
                     if response == "lock" {
-                        let mut guard = draft_cb.borrow_mut();
-                        let hw_ref = hw_cb.borrow();
-                        let tpl = ensure_tpl_mut(&mut guard, hw_ref.as_ref());
-                        tpl.allow_lock = true;
+                        {
+                            let mut guard = draft_cb.borrow_mut();
+                            let hw_ref = hw_cb.borrow();
+                            let tpl = ensure_tpl_mut(&mut guard, hw_ref.as_ref());
+                            tpl.allow_lock = true;
+                        }
                     } else {
                         updating_cb.set(true);
                         sw_cb.set_active(false);
@@ -458,6 +489,7 @@ impl TplView {
                             tpl.allow_lock = false;
                         }
                     }
+                    on_changed_cb();
                 });
 
                 dialog.present(Some(sw));
@@ -468,32 +500,37 @@ impl TplView {
     fn connect_pl_switch(&self, sw: &adw::SwitchRow, is_pl1: bool, is_enabled_field: bool) {
         let updating = Rc::clone(&self.updating);
         let draft = Rc::clone(&self.draft_profile);
+        let on_changed = Rc::clone(&self.on_draft_changed);
         let hw = Rc::clone(&self.last_hw_tpl);
         sw.connect_active_notify(move |row| {
             if updating.get() {
                 return;
             }
-            let mut guard = draft.borrow_mut();
-            let hw_ref = hw.borrow();
-            let tpl = ensure_tpl_mut(&mut guard, hw_ref.as_ref());
-            let target = if is_pl1 {
-                tpl.pl1.as_mut()
-            } else {
-                tpl.pl2.as_mut()
-            };
-            if let Some(limit) = target {
-                if is_enabled_field {
-                    limit.enabled = row.is_active();
+            {
+                let mut guard = draft.borrow_mut();
+                let hw_ref = hw.borrow();
+                let tpl = ensure_tpl_mut(&mut guard, hw_ref.as_ref());
+                let target = if is_pl1 {
+                    tpl.pl1.as_mut()
                 } else {
-                    limit.clamped = row.is_active();
+                    tpl.pl2.as_mut()
+                };
+                if let Some(limit) = target {
+                    if is_enabled_field {
+                        limit.enabled = row.is_active();
+                    } else {
+                        limit.clamped = row.is_active();
+                    }
                 }
             }
+            on_changed();
         });
     }
 
     fn connect_pl_spin(&self, spin: &adw::SpinRow, is_pl1: bool, is_watts_field: bool) {
         let updating = Rc::clone(&self.updating);
         let draft = Rc::clone(&self.draft_profile);
+        let on_changed = Rc::clone(&self.on_draft_changed);
         let hw = Rc::clone(&self.last_hw_tpl);
         let view = self.clone();
         spin.connect_value_notify(move |row| {
@@ -525,6 +562,7 @@ impl TplView {
             if is_watts_field {
                 view.update_pl_order_banner();
             }
+            on_changed();
         });
     }
 
@@ -616,9 +654,22 @@ fn build_watts_spin_row(title: &str, subtitle: &str, initial: f64) -> adw::SpinR
     row
 }
 
-fn build_tau_spin_row(title: &str, subtitle: &str, initial: f64) -> adw::SpinRow {
-    let adj = gtk4::Adjustment::new(initial, MIN_TAU_SECS, MAX_TAU_SECS, 0.5, 5.0, 0.0);
-    let row = adw::SpinRow::new(Some(&adj), 0.5, 3);
+fn build_tau_spin_row(
+    title: &str,
+    subtitle: &str,
+    initial: f64,
+    step_increment: f64,
+) -> adw::SpinRow {
+    let page_increment = (step_increment * 10.0).max(0.1);
+    let adj = gtk4::Adjustment::new(
+        initial,
+        MIN_TAU_SECS,
+        MAX_TAU_SECS,
+        step_increment,
+        page_increment,
+        0.0,
+    );
+    let row = adw::SpinRow::new(Some(&adj), step_increment, 3);
     row.set_title(title);
     row.set_subtitle(subtitle);
     row.set_numeric(true);
@@ -691,5 +742,31 @@ mod tests {
         assert_eq!(tpl.pl2.as_ref().unwrap().watts, 115.0);
         assert!(tpl.sync_mmio);
         assert!(!tpl.allow_lock);
+    }
+
+    #[test]
+    fn ensure_tpl_mut_clamps_out_of_range_hardware_watts() {
+        let mut profile = Profile::default();
+        let hw = TplState {
+            pl1: PowerLimit {
+                watts: 1.5,
+                tau_secs: 28.0,
+                enabled: true,
+                clamped: true,
+            },
+            pl2: PowerLimit {
+                watts: 500.0,
+                tau_secs: 0.00244,
+                enabled: true,
+                clamped: false,
+            },
+            locked: false,
+            mmio_pl1_w: None,
+            mmio_pl2_w: None,
+        };
+
+        let tpl = ensure_tpl_mut(&mut profile, Some(&hw));
+        assert_eq!(tpl.pl1.as_ref().unwrap().watts, MIN_POWER_WATTS);
+        assert_eq!(tpl.pl2.as_ref().unwrap().watts, MAX_POWER_WATTS);
     }
 }

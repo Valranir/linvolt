@@ -131,6 +131,7 @@ struct FreqSpinPair {
 pub struct ThrottlingView {
     root: gtk4::ScrolledWindow,
     draft_profile: Rc<RefCell<Profile>>,
+    on_draft_changed: Rc<dyn Fn()>,
     last_snapshot: Rc<RefCell<Option<GuiSnapshot>>>,
     last_tjmax_c: Rc<Cell<u8>>,
     updating: Rc<Cell<bool>>,
@@ -149,7 +150,8 @@ pub struct ThrottlingView {
 
 impl ThrottlingView {
     /// Builds the Throttling & HWP view bound to `draft_profile`.
-    pub fn new(draft_profile: Rc<RefCell<Profile>>) -> Self {
+    pub fn new(draft_profile: Rc<RefCell<Profile>>, on_draft_changed: impl Fn() + 'static) -> Self {
+        let on_draft_changed: Rc<dyn Fn()> = Rc::new(on_draft_changed);
         let last_snapshot = Rc::new(RefCell::new(None));
         let last_tjmax_c = Rc::new(Cell::new(DEFAULT_TJMAX_C));
         let updating = Rc::new(Cell::new(false));
@@ -288,6 +290,7 @@ impl ThrottlingView {
         let view = Self {
             root,
             draft_profile,
+            on_draft_changed,
             last_snapshot,
             last_tjmax_c,
             updating,
@@ -312,15 +315,21 @@ impl ThrottlingView {
         {
             let updating = Rc::clone(&self.updating);
             let draft = Rc::clone(&self.draft_profile);
+            let on_changed = Rc::clone(&self.on_draft_changed);
             let last_snap = Rc::clone(&self.last_snapshot);
             self.bd_prochot_row.connect_active_notify(move |sw| {
                 if updating.get() {
                     return;
                 }
+                let mut changed = false;
                 if let Some(ref snap) = *last_snap.borrow() {
                     let mut guard = draft.borrow_mut();
                     let thermal = ensure_thermal_mut(&mut guard, snap);
                     thermal.bd_prochot_enabled = Some(sw.is_active());
+                    changed = true;
+                }
+                if changed {
+                    on_changed();
                 }
             });
         }
@@ -329,15 +338,21 @@ impl ThrottlingView {
         {
             let updating = Rc::clone(&self.updating);
             let draft = Rc::clone(&self.draft_profile);
+            let on_changed = Rc::clone(&self.on_draft_changed);
             let last_snap = Rc::clone(&self.last_snapshot);
             self.turbo_row.connect_active_notify(move |sw| {
                 if updating.get() {
                     return;
                 }
+                let mut changed = false;
                 if let Some(ref snap) = *last_snap.borrow() {
                     let mut guard = draft.borrow_mut();
                     let thermal = ensure_thermal_mut(&mut guard, snap);
                     thermal.turbo_disabled = Some(sw.is_active());
+                    changed = true;
+                }
+                if changed {
+                    on_changed();
                 }
             });
         }
@@ -346,6 +361,7 @@ impl ThrottlingView {
         {
             let updating = Rc::clone(&self.updating);
             let draft = Rc::clone(&self.draft_profile);
+            let on_changed = Rc::clone(&self.on_draft_changed);
             let last_snap = Rc::clone(&self.last_snapshot);
             let last_tjmax = Rc::clone(&self.last_tjmax_c);
             let row = self.prochot_row.clone();
@@ -360,17 +376,23 @@ impl ThrottlingView {
                 scale.set_value(f64::from(offset));
                 spin.set_value(f64::from(offset));
                 row.set_subtitle(&format_effective_tjmax(last_tjmax.get(), offset));
+                let mut changed = false;
                 if let Some(ref snap) = *last_snap.borrow() {
                     let mut guard = draft.borrow_mut();
                     let thermal = ensure_thermal_mut(&mut guard, snap);
                     thermal.prochot_offset_c = Some(offset);
+                    changed = true;
                 }
                 updating.set(false);
+                if changed {
+                    on_changed();
+                }
             });
         }
         {
             let updating = Rc::clone(&self.updating);
             let draft = Rc::clone(&self.draft_profile);
+            let on_changed = Rc::clone(&self.on_draft_changed);
             let last_snap = Rc::clone(&self.last_snapshot);
             let last_tjmax = Rc::clone(&self.last_tjmax_c);
             let row = self.prochot_row.clone();
@@ -385,12 +407,17 @@ impl ThrottlingView {
                 spin.set_value(f64::from(offset));
                 scale.set_value(f64::from(offset));
                 row.set_subtitle(&format_effective_tjmax(last_tjmax.get(), offset));
+                let mut changed = false;
                 if let Some(ref snap) = *last_snap.borrow() {
                     let mut guard = draft.borrow_mut();
                     let thermal = ensure_thermal_mut(&mut guard, snap);
                     thermal.prochot_offset_c = Some(offset);
+                    changed = true;
                 }
                 updating.set(false);
+                if changed {
+                    on_changed();
+                }
             });
         }
 
@@ -398,6 +425,7 @@ impl ThrottlingView {
         {
             let updating = Rc::clone(&self.updating);
             let draft = Rc::clone(&self.draft_profile);
+            let on_changed = Rc::clone(&self.on_draft_changed);
             let last_snap = Rc::clone(&self.last_snapshot);
             let model = self.epp_model.clone();
             self.epp_row.connect_selected_notify(move |combo| {
@@ -408,10 +436,15 @@ impl ThrottlingView {
                 let Some(selected) = model.string(idx) else {
                     return;
                 };
+                let mut changed = false;
                 if let Some(ref snap) = *last_snap.borrow() {
                     let mut guard = draft.borrow_mut();
                     let hwp = ensure_hwp_mut(&mut guard, snap);
                     hwp.epp = Some(selected.to_string());
+                    changed = true;
+                }
+                if changed {
+                    on_changed();
                 }
             });
         }
@@ -426,6 +459,7 @@ impl ThrottlingView {
         {
             let updating = Rc::clone(&self.updating);
             let draft = Rc::clone(&self.draft_profile);
+            let on_changed = Rc::clone(&self.on_draft_changed);
             let last_snap = Rc::clone(&self.last_snapshot);
             let min_row = pair.min_row.clone();
             let max_row = pair.max_row.clone();
@@ -441,18 +475,24 @@ impl ThrottlingView {
                 let normalized = normalize_freq_bounds(req_min, cur_max, hw_min, hw_max);
                 min_row.set_value(f64::from(normalized.min_mhz));
                 max_row.set_value(f64::from(normalized.max_mhz));
+                let mut changed = false;
                 if let Some(ref snap) = *last_snap.borrow() {
                     let mut guard = draft.borrow_mut();
                     let hwp = ensure_hwp_mut(&mut guard, snap);
                     set_domain_freq(hwp, domain, normalized);
+                    changed = true;
                 }
                 updating.set(false);
+                if changed {
+                    on_changed();
+                }
             });
         }
 
         {
             let updating = Rc::clone(&self.updating);
             let draft = Rc::clone(&self.draft_profile);
+            let on_changed = Rc::clone(&self.on_draft_changed);
             let last_snap = Rc::clone(&self.last_snapshot);
             let min_row = pair.min_row.clone();
             let max_row = pair.max_row.clone();
@@ -471,12 +511,17 @@ impl ThrottlingView {
                     normalize_freq_bounds(cur_min.min(req_max), req_max, hw_min, hw_max);
                 min_row.set_value(f64::from(normalized.min_mhz));
                 max_row.set_value(f64::from(normalized.max_mhz));
+                let mut changed = false;
                 if let Some(ref snap) = *last_snap.borrow() {
                     let mut guard = draft.borrow_mut();
                     let hwp = ensure_hwp_mut(&mut guard, snap);
                     set_domain_freq(hwp, domain, normalized);
+                    changed = true;
                 }
                 updating.set(false);
+                if changed {
+                    on_changed();
+                }
             });
         }
     }

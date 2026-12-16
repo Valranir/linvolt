@@ -129,15 +129,15 @@ in
     };
 
     enforceIntervalSecs = lib.mkOption {
-      type = lib.types.ints.positive;
+      type = lib.types.ints.unsigned;
       default = 5;
-      description = "Periodic power-limit reconciliation interval in seconds.";
+      description = "Periodic power-limit reconciliation interval in seconds (0 disables).";
     };
 
     confirmTimeoutSecs = lib.mkOption {
-      type = lib.types.ints.positive;
+      type = lib.types.ints.unsigned;
       default = 15;
-      description = "Seconds before an unconfirmed transient apply automatically reverts.";
+      description = "Seconds before an unconfirmed transient apply automatically reverts (0 disables).";
     };
 
     acProfile = lib.mkOption {

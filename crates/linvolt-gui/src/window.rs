@@ -61,8 +61,18 @@ const SIDEBAR_ITEMS: [SidebarItem; 6] = [
 
 /// Computes the header status pill text for a [`GuiSnapshot`].
 pub fn format_status_pill(snap: &GuiSnapshot) -> &'static str {
+    format_status_pill_with_draft(snap, false)
+}
+
+/// Computes the header status pill text for a [`GuiSnapshot`] and local unapplied draft state.
+pub fn format_status_pill_with_draft(
+    snap: &GuiSnapshot,
+    has_unapplied_edits: bool,
+) -> &'static str {
     if snap.safe_mode {
         "Safe Mode"
+    } else if has_unapplied_edits {
+        "Unsaved Draft"
     } else if snap.dirty {
         "Unsaved"
     } else if snap.is_mock {
@@ -70,6 +80,41 @@ pub fn format_status_pill(snap: &GuiSnapshot) -> &'static str {
     } else {
         "Connected"
     }
+}
+
+/// Returns `true` when the in-progress UI `draft` differs from the last `applied` profile.
+pub fn has_unapplied_edits(draft: &Profile, applied: &Profile) -> bool {
+    draft != applied
+}
+
+/// Computes `(save_enabled, revert_enabled)` from Safe Mode, daemon dirty state, and draft edits.
+pub fn compute_save_revert_sensitivity(
+    safe_mode: bool,
+    daemon_dirty: bool,
+    has_unapplied_edits: bool,
+) -> (bool, bool) {
+    if safe_mode {
+        return (false, false);
+    }
+    let save_enabled = daemon_dirty && !has_unapplied_edits;
+    let revert_enabled = daemon_dirty || has_unapplied_edits;
+    (save_enabled, revert_enabled)
+}
+
+/// Returns `true` when `sync_from_snapshot` should reset `draft_profile` and `applied_profile`.
+pub fn should_reset_draft(
+    force_reset: bool,
+    prev_active_profile: &str,
+    next_active_profile: &str,
+    prev_dirty: bool,
+    next_dirty: bool,
+    prev_watchdog_active: bool,
+    next_watchdog_active: bool,
+) -> bool {
+    force_reset
+        || prev_active_profile != next_active_profile
+        || (prev_dirty && !next_dirty)
+        || (prev_watchdog_active && !next_watchdog_active)
 }
 
 /// Formats the watchdog confirmation banner countdown title.
@@ -87,8 +132,11 @@ pub fn should_emit_disconnect_toast(was_disconnected: bool, force_toast: bool) -
 struct WindowController {
     client: Arc<dyn GuiClient>,
     draft_profile: Rc<RefCell<Profile>>,
+    applied_profile: Rc<RefCell<Profile>>,
     last_active_profile: Rc<RefCell<String>>,
     last_dirty: Rc<Cell<bool>>,
+    last_watchdog_active: Rc<Cell<bool>>,
+    last_snapshot: Rc<RefCell<Option<GuiSnapshot>>>,
     disconnected: Rc<Cell<bool>>,
     is_syncing_dropdown: Rc<Cell<bool>>,
     profile_list_model: gtk4::StringList,
@@ -117,6 +165,10 @@ impl WindowController {
         self.toast_overlay.add_toast(adw::Toast::new(message));
     }
 
+    fn has_unapplied_edits(&self) -> bool {
+        has_unapplied_edits(&self.draft_profile.borrow(), &self.applied_profile.borrow())
+    }
+
     fn sync_from_snapshot(
         &self,
         snap: &GuiSnapshot,
@@ -129,16 +181,25 @@ impl WindowController {
             self.dashboard_view.update(snap);
         }
 
-        let profile_changed = *self.last_active_profile.borrow() != snap.active_profile;
-        let dirty_cleared = self.last_dirty.get() && !snap.dirty;
-        if force_reset_draft || profile_changed || dirty_cleared {
+        let initial_sync = self.last_snapshot.borrow().is_none();
+        let reset_draft = should_reset_draft(
+            force_reset_draft || initial_sync,
+            &self.last_active_profile.borrow(),
+            &snap.active_profile,
+            self.last_dirty.get(),
+            snap.dirty,
+            self.last_watchdog_active.get(),
+            snap.watchdog_active,
+        );
+        if reset_draft {
             let next_draft = snap
                 .config
                 .profiles
                 .get(&snap.active_profile)
                 .cloned()
                 .unwrap_or_default();
-            *self.draft_profile.borrow_mut() = next_draft;
+            *self.draft_profile.borrow_mut() = next_draft.clone();
+            *self.applied_profile.borrow_mut() = next_draft;
             let draft_ref = self.draft_profile.borrow();
             self.fivr_view.sync_from_draft(&draft_ref);
             self.tpl_view.sync_from_draft(&draft_ref, snap.tpl.as_ref());
@@ -146,6 +207,8 @@ impl WindowController {
         }
         *self.last_active_profile.borrow_mut() = snap.active_profile.clone();
         self.last_dirty.set(snap.dirty);
+        self.last_watchdog_active.set(snap.watchdog_active);
+        *self.last_snapshot.borrow_mut() = Some(snap.clone());
 
         self.fivr_view.update(snap);
         self.tpl_view.update(snap);
@@ -153,16 +216,7 @@ impl WindowController {
         self.benchmark_view.record_telemetry(&snap.telemetry);
         self.profiles_view.update(snap);
         self.sync_profile_dropdown(snap);
-        self.sync_status_pill(snap);
-
-        let controls_enabled = !snap.safe_mode;
-        self.profile_dropdown.set_sensitive(controls_enabled);
-        self.apply_btn.set_sensitive(controls_enabled);
-        self.save_btn.set_sensitive(controls_enabled);
-        self.revert_btn.set_sensitive(controls_enabled);
-        self.apply_action.set_enabled(controls_enabled);
-        self.save_action.set_enabled(controls_enabled);
-        self.revert_action.set_enabled(controls_enabled);
+        self.sync_action_sensitivity();
 
         self.safe_mode_banner.set_revealed(snap.safe_mode);
         self.watchdog_row.set_visible(snap.watchdog_active);
@@ -170,6 +224,42 @@ impl WindowController {
         if snap.watchdog_active {
             self.watchdog_banner
                 .set_title(&format_watchdog_title(snap.watchdog_remaining_secs));
+        }
+    }
+
+    fn sync_action_sensitivity(&self) {
+        let unapplied = self.has_unapplied_edits();
+        let snap_opt = self.last_snapshot.borrow().clone();
+
+        match snap_opt {
+            Some(ref snap) => {
+                let controls_enabled = !snap.safe_mode;
+                let (save_enabled, revert_enabled) =
+                    compute_save_revert_sensitivity(snap.safe_mode, snap.dirty, unapplied);
+
+                self.profile_dropdown.set_sensitive(controls_enabled);
+                self.apply_btn.set_sensitive(controls_enabled);
+                self.apply_action.set_enabled(controls_enabled);
+                self.save_btn.set_sensitive(save_enabled);
+                self.save_action.set_enabled(save_enabled);
+                self.save_btn.set_tooltip_text(Some(if unapplied {
+                    "Apply changes before saving to profile"
+                } else {
+                    "Persist active settings to profile configuration (Ctrl+S)"
+                }));
+                self.revert_btn.set_sensitive(revert_enabled);
+                self.revert_action.set_enabled(revert_enabled);
+                self.sync_status_pill(snap, unapplied);
+            }
+            None => {
+                self.profile_dropdown.set_sensitive(false);
+                self.apply_btn.set_sensitive(false);
+                self.apply_action.set_enabled(false);
+                self.save_btn.set_sensitive(false);
+                self.save_action.set_enabled(false);
+                self.revert_btn.set_sensitive(false);
+                self.revert_action.set_enabled(false);
+            }
         }
     }
 
@@ -201,8 +291,8 @@ impl WindowController {
         self.is_syncing_dropdown.set(false);
     }
 
-    fn sync_status_pill(&self, snap: &GuiSnapshot) {
-        let label = format_status_pill(snap);
+    fn sync_status_pill(&self, snap: &GuiSnapshot, has_unapplied_edits: bool) {
+        let label = format_status_pill_with_draft(snap, has_unapplied_edits);
         self.status_pill.set_text(label);
         for cls in [
             "metric-danger",
@@ -214,7 +304,7 @@ impl WindowController {
         }
         let accent = if snap.safe_mode {
             "metric-danger"
-        } else if snap.dirty {
+        } else if has_unapplied_edits || snap.dirty {
             "metric-warning"
         } else if snap.is_mock {
             "metric-power"
@@ -245,6 +335,7 @@ impl WindowController {
         let allow_lock = draft.tpl.as_ref().is_some_and(|t| t.allow_lock);
         match self.client.apply_profile(&draft, allow_lock, true) {
             Ok(_) => {
+                *self.applied_profile.borrow_mut() = draft;
                 self.show_toast("Applied tuning settings (confirm within timeout)");
                 self.refresh(false, false, true);
             }
@@ -253,6 +344,11 @@ impl WindowController {
     }
 
     fn trigger_save(&self) {
+        if self.has_unapplied_edits() {
+            self.show_toast("Apply changes before saving to profile");
+            self.sync_action_sensitivity();
+            return;
+        }
         match self.client.save_active_profile() {
             Ok(()) => {
                 self.show_toast("Saved active profile settings");
@@ -263,12 +359,17 @@ impl WindowController {
     }
 
     fn trigger_revert(&self) {
-        match self.client.revert() {
-            Ok(()) => {
-                self.show_toast("Reverted to saved profile");
-                self.refresh(false, true, true);
+        if self.last_dirty.get() {
+            match self.client.revert() {
+                Ok(()) => {
+                    self.show_toast("Reverted to saved profile");
+                    self.refresh(false, true, true);
+                }
+                Err(err) => self.show_toast(&err),
             }
-            Err(err) => self.show_toast(&err),
+        } else if self.has_unapplied_edits() {
+            self.show_toast("Discarded unapplied draft edits");
+            self.refresh(false, true, true);
         }
     }
 }
@@ -290,7 +391,8 @@ pub fn build_main_window(
         .as_ref()
         .and_then(|s| s.config.profiles.get(&s.active_profile).cloned())
         .unwrap_or_default();
-    let draft_profile = Rc::new(RefCell::new(initial_draft));
+    let draft_profile = Rc::new(RefCell::new(initial_draft.clone()));
+    let applied_profile = Rc::new(RefCell::new(initial_draft));
 
     // Sidebar list & navigation stack
     let stack = gtk4::Stack::builder()
@@ -416,9 +518,30 @@ pub fn build_main_window(
             }
         })
     };
-    let fivr_view = FivrView::new(Rc::clone(&draft_profile));
-    let tpl_view = TplView::new(Rc::clone(&draft_profile));
-    let throttling_view = ThrottlingView::new(Rc::clone(&draft_profile));
+    let fivr_view = {
+        let slot = Rc::clone(&controller_slot);
+        FivrView::new(Rc::clone(&draft_profile), move || {
+            if let Some(ctrl) = slot.borrow().as_ref() {
+                ctrl.sync_action_sensitivity();
+            }
+        })
+    };
+    let tpl_view = {
+        let slot = Rc::clone(&controller_slot);
+        TplView::new(Rc::clone(&draft_profile), move || {
+            if let Some(ctrl) = slot.borrow().as_ref() {
+                ctrl.sync_action_sensitivity();
+            }
+        })
+    };
+    let throttling_view = {
+        let slot = Rc::clone(&controller_slot);
+        ThrottlingView::new(Rc::clone(&draft_profile), move || {
+            if let Some(ctrl) = slot.borrow().as_ref() {
+                ctrl.sync_action_sensitivity();
+            }
+        })
+    };
     let benchmark_view = BenchmarkView::new();
     let profiles_view = {
         let slot = Rc::clone(&controller_slot);
@@ -493,10 +616,18 @@ pub fn build_main_window(
     let controller = WindowController {
         client,
         draft_profile,
+        applied_profile,
         last_active_profile: Rc::new(RefCell::new(initial_active)),
         last_dirty: Rc::new(Cell::new(
             initial_snapshot.as_ref().map(|s| s.dirty).unwrap_or(false),
         )),
+        last_watchdog_active: Rc::new(Cell::new(
+            initial_snapshot
+                .as_ref()
+                .map(|s| s.watchdog_active)
+                .unwrap_or(false),
+        )),
+        last_snapshot: Rc::new(RefCell::new(initial_snapshot.clone())),
         disconnected: Rc::new(Cell::new(initial_fetch.is_err())),
         is_syncing_dropdown: Rc::new(Cell::new(false)),
         profile_list_model,
@@ -524,6 +655,7 @@ pub fn build_main_window(
     match initial_fetch {
         Ok(ref snap) => controller.sync_from_snapshot(snap, true, true),
         Err(ref err) => {
+            controller.sync_action_sensitivity();
             controller.dashboard_view.show_disconnected(err);
             controller.show_toast(err);
         }
@@ -667,6 +799,7 @@ pub fn build_main_window(
             .clone()
             .connect_button_clicked(move |_| match ctrl.client.confirm_apply() {
                 Ok(()) => {
+                    ctrl.last_watchdog_active.set(false);
                     ctrl.show_toast("Confirmed new settings");
                     ctrl.refresh(false, false, true);
                 }
@@ -764,5 +897,98 @@ mod tests {
         assert!(!should_emit_disconnect_toast(true, false));
         // Explicit user action forces toast even when already disconnected
         assert!(should_emit_disconnect_toast(true, true));
+    }
+
+    #[test]
+    fn format_status_pill_with_draft_shows_unsaved_draft_before_dirty() {
+        let client = MockGuiClient::new();
+        let mut snap = client.fetch_snapshot().unwrap();
+        assert_eq!(format_status_pill_with_draft(&snap, true), "Unsaved Draft");
+
+        snap.dirty = true;
+        assert_eq!(format_status_pill_with_draft(&snap, false), "Unsaved");
+        assert_eq!(format_status_pill_with_draft(&snap, true), "Unsaved Draft");
+
+        snap.safe_mode = true;
+        assert_eq!(format_status_pill_with_draft(&snap, true), "Safe Mode");
+    }
+
+    #[test]
+    fn has_unapplied_edits_detects_profile_divergence() {
+        use linvolt_core::fivr::VoltagePlane;
+
+        let applied = Profile::default();
+        let mut draft = applied.clone();
+        assert!(!has_unapplied_edits(&draft, &applied));
+
+        draft.fivr.insert(VoltagePlane::Core, -50.0);
+        assert!(has_unapplied_edits(&draft, &applied));
+    }
+
+    #[test]
+    fn compute_save_revert_sensitivity_enforces_apply_before_save_flow() {
+        // Safe Mode disables both Save and Revert
+        assert_eq!(
+            compute_save_revert_sensitivity(true, true, true),
+            (false, false)
+        );
+        assert_eq!(
+            compute_save_revert_sensitivity(true, true, false),
+            (false, false)
+        );
+
+        // Clean state: nothing to save or revert
+        assert_eq!(
+            compute_save_revert_sensitivity(false, false, false),
+            (false, false)
+        );
+
+        // Unapplied slider edits only: Save disabled (must Apply first), Revert enabled
+        assert_eq!(
+            compute_save_revert_sensitivity(false, false, true),
+            (false, true)
+        );
+
+        // Daemon dirty + unapplied further edits: Save disabled until Apply, Revert enabled
+        assert_eq!(
+            compute_save_revert_sensitivity(false, true, true),
+            (false, true)
+        );
+
+        // Daemon dirty + draft matches applied: both Save and Revert enabled
+        assert_eq!(
+            compute_save_revert_sensitivity(false, true, false),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn should_reset_draft_handles_watchdog_expiry_even_when_dirty_stays_true() {
+        // Steady polling with no transitions
+        assert!(!should_reset_draft(
+            false, "Balanced", "Balanced", true, true, true, true
+        ));
+
+        // Watchdog expiry (true -> false) resets draft even if dirty stays true
+        assert!(should_reset_draft(
+            false, "Balanced", "Balanced", true, true, true, false
+        ));
+
+        // Profile change or dirty cleared or explicit force_reset also reset
+        assert!(should_reset_draft(
+            false,
+            "Balanced",
+            "Performance",
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(should_reset_draft(
+            false, "Balanced", "Balanced", true, false, false, false
+        ));
+        assert!(should_reset_draft(
+            true, "Balanced", "Balanced", false, false, false, false
+        ));
     }
 }

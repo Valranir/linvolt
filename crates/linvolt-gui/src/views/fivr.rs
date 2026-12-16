@@ -98,6 +98,7 @@ struct FivrPlaneRow {
 pub struct FivrView {
     root: gtk4::ScrolledWindow,
     draft_profile: Rc<RefCell<Profile>>,
+    on_draft_changed: Rc<dyn Fn()>,
     updating: Rc<Cell<bool>>,
     note_banner: adw::Banner,
     link_switch: adw::SwitchRow,
@@ -106,7 +107,8 @@ pub struct FivrView {
 
 impl FivrView {
     /// Builds the FIVR Voltage Offset view bound to `draft_profile`.
-    pub fn new(draft_profile: Rc<RefCell<Profile>>) -> Self {
+    pub fn new(draft_profile: Rc<RefCell<Profile>>, on_draft_changed: impl Fn() + 'static) -> Self {
+        let on_draft_changed: Rc<dyn Fn()> = Rc::new(on_draft_changed);
         let updating = Rc::new(Cell::new(false));
 
         let note_banner = adw::Banner::builder()
@@ -175,6 +177,7 @@ impl FivrView {
                 .adjustment(&scale_adj)
                 .draw_value(false)
                 .digits(1)
+                .round_digits(1)
                 .width_request(180)
                 .valign(gtk4::Align::Center)
                 .build();
@@ -234,6 +237,7 @@ impl FivrView {
         let view = Self {
             root,
             draft_profile,
+            on_draft_changed,
             updating,
             note_banner,
             link_switch,
@@ -259,6 +263,7 @@ impl FivrView {
         {
             let updating = Rc::clone(&self.updating);
             let draft = Rc::clone(&self.draft_profile);
+            let on_changed = Rc::clone(&self.on_draft_changed);
             let cache = cache_widgets.clone();
             let core = core_widgets.clone();
             self.link_switch.connect_active_notify(move |sw| {
@@ -285,6 +290,7 @@ impl FivrView {
                     cache_row.spin.set_value(core_mv);
                 }
                 updating.set(false);
+                on_changed();
             });
         }
 
@@ -300,6 +306,7 @@ impl FivrView {
             {
                 let updating = Rc::clone(&self.updating);
                 let draft = Rc::clone(&self.draft_profile);
+                let on_changed = Rc::clone(&self.on_draft_changed);
                 let link_sw = self.link_switch.clone();
                 let spin = row.spin.clone();
                 let partner_ref = partner.clone();
@@ -323,12 +330,14 @@ impl FivrView {
                         }
                     }
                     updating.set(false);
+                    on_changed();
                 });
             }
 
             {
                 let updating = Rc::clone(&self.updating);
                 let draft = Rc::clone(&self.draft_profile);
+                let on_changed = Rc::clone(&self.on_draft_changed);
                 let link_sw = self.link_switch.clone();
                 let scale = row.scale.clone();
                 let partner_ref = partner;
@@ -352,6 +361,7 @@ impl FivrView {
                         }
                     }
                     updating.set(false);
+                    on_changed();
                 });
             }
         }
