@@ -189,7 +189,7 @@ enum SafeModeAction {
     /// Query whether crash-guard Safe Mode is currently active.
     Status,
 
-    /// Clear crash-guard Safe Mode and apply the startup profile.
+    /// Clear crash-guard Safe Mode without applying hardware changes.
     Clear,
 }
 
@@ -268,6 +268,74 @@ fn enforce_direct_write_guard_if_needed(cli: &Cli) -> Result<(), Box<dyn Error>>
         check_direct_write_guard(cli.read_only, cli.dry_run, is_daemon_running_on_system_bus)?;
     }
     Ok(())
+}
+
+trait DaemonClient {
+    fn get_status_json(&self) -> Result<String, Box<dyn Error>>;
+    fn list_profiles(&self) -> Result<Vec<String>, Box<dyn Error>>;
+    fn get_active_profile(&self) -> Result<String, Box<dyn Error>>;
+    fn get_safe_mode(&self) -> Result<bool, Box<dyn Error>>;
+    fn set_profile(&self, name: &str, allow_lock: bool) -> Result<String, Box<dyn Error>>;
+    fn apply_profile_json(
+        &self,
+        profile_json: &str,
+        allow_lock: bool,
+        with_watchdog: bool,
+    ) -> Result<String, Box<dyn Error>>;
+    fn confirm_apply(&self) -> Result<(), Box<dyn Error>>;
+    fn save_active_profile(&self) -> Result<(), Box<dyn Error>>;
+    fn revert(&self) -> Result<(), Box<dyn Error>>;
+    fn clear_safe_mode(&self) -> Result<(), Box<dyn Error>>;
+}
+
+impl DaemonClient for Daemon1Proxy<'static> {
+    fn get_status_json(&self) -> Result<String, Box<dyn Error>> {
+        Daemon1Proxy::get_status_json(self).map_err(|err| wrap_dbus_err("GetStatusJson", err))
+    }
+
+    fn list_profiles(&self) -> Result<Vec<String>, Box<dyn Error>> {
+        Daemon1Proxy::list_profiles(self).map_err(|err| wrap_dbus_err("ListProfiles", err))
+    }
+
+    fn get_active_profile(&self) -> Result<String, Box<dyn Error>> {
+        Daemon1Proxy::get_active_profile(self).map_err(|err| wrap_dbus_err("GetActiveProfile", err))
+    }
+
+    fn get_safe_mode(&self) -> Result<bool, Box<dyn Error>> {
+        Daemon1Proxy::get_safe_mode(self).map_err(|err| wrap_dbus_err("GetSafeMode", err))
+    }
+
+    fn set_profile(&self, name: &str, allow_lock: bool) -> Result<String, Box<dyn Error>> {
+        Daemon1Proxy::set_profile(self, name, allow_lock)
+            .map_err(|err| wrap_dbus_err("SetProfile", err))
+    }
+
+    fn apply_profile_json(
+        &self,
+        profile_json: &str,
+        allow_lock: bool,
+        with_watchdog: bool,
+    ) -> Result<String, Box<dyn Error>> {
+        Daemon1Proxy::apply_profile_json(self, profile_json, allow_lock, with_watchdog)
+            .map_err(|err| wrap_dbus_err("ApplyProfileJson", err))
+    }
+
+    fn confirm_apply(&self) -> Result<(), Box<dyn Error>> {
+        Daemon1Proxy::confirm_apply(self).map_err(|err| wrap_dbus_err("ConfirmApply", err))
+    }
+
+    fn save_active_profile(&self) -> Result<(), Box<dyn Error>> {
+        Daemon1Proxy::save_active_profile(self)
+            .map_err(|err| wrap_dbus_err("SaveActiveProfile", err))
+    }
+
+    fn revert(&self) -> Result<(), Box<dyn Error>> {
+        Daemon1Proxy::revert(self).map_err(|err| wrap_dbus_err("Revert", err))
+    }
+
+    fn clear_safe_mode(&self) -> Result<(), Box<dyn Error>> {
+        Daemon1Proxy::clear_safe_mode(self).map_err(|err| wrap_dbus_err("ClearSafeMode", err))
+    }
 }
 
 fn connect_daemon(session_bus: bool) -> Result<Daemon1Proxy<'static>, Box<dyn Error>> {
@@ -372,11 +440,8 @@ fn run_status(backend: &dyn HardwareBackend, json: bool) -> Result<(), Box<dyn E
     Ok(())
 }
 
-fn run_dbus_status(session_bus: bool, json: bool) -> Result<(), Box<dyn Error>> {
-    let proxy = connect_daemon(session_bus)?;
-    let raw = proxy
-        .get_status_json()
-        .map_err(|err| wrap_dbus_err("GetStatusJson", err))?;
+fn run_dbus_status(client: &dyn DaemonClient, json: bool) -> Result<(), Box<dyn Error>> {
+    let raw = client.get_status_json()?;
 
     if json {
         let parsed: serde_json::Value = serde_json::from_str(&raw)?;
@@ -582,14 +647,13 @@ fn run_apply(
 }
 
 fn run_dbus_apply(
-    session_bus: bool,
+    client: &dyn DaemonClient,
     profile_name: &str,
     config_path: Option<PathBuf>,
     allow_lock: bool,
     no_confirm: bool,
     json: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let proxy = connect_daemon(session_bus)?;
     let with_watchdog = !no_confirm;
 
     let (report_json, used_watchdog) = if let Some(path) = config_path {
@@ -602,14 +666,10 @@ fn run_dbus_apply(
             )
         })?;
         let profile_json = serde_json::to_string(profile)?;
-        let report = proxy
-            .apply_profile_json(&profile_json, allow_lock, with_watchdog)
-            .map_err(|err| wrap_dbus_err("ApplyProfileJson", err))?;
+        let report = client.apply_profile_json(&profile_json, allow_lock, with_watchdog)?;
         (report, with_watchdog)
     } else {
-        let report = proxy
-            .set_profile(profile_name, allow_lock)
-            .map_err(|err| wrap_dbus_err("SetProfile", err))?;
+        let report = client.set_profile(profile_name, allow_lock)?;
         (report, false)
     };
 
@@ -624,47 +684,39 @@ fn run_dbus_apply(
 }
 
 fn run_dbus_profile_set(
-    session_bus: bool,
+    client: &dyn DaemonClient,
     profile_name: &str,
     allow_lock: bool,
     json: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let proxy = connect_daemon(session_bus)?;
-    let report_json = proxy
-        .set_profile(profile_name, allow_lock)
-        .map_err(|err| wrap_dbus_err("SetProfile", err))?;
+    let report_json = client.set_profile(profile_name, allow_lock)?;
     let report: ApplyReport = serde_json::from_str(&report_json)?;
     print_apply_output(AccessMode::ReadWrite, profile_name, &report, json)
 }
 
-fn run_profile_list(cli: &Cli) -> Result<(), Box<dyn Error>> {
-    if cli.mock || cli.direct {
-        let cfg = Config::default_builtin();
-        let profiles: Vec<String> = cfg.profiles.keys().cloned().collect();
-        if cli.json {
-            let payload = serde_json::json!({
-                "active_profile": serde_json::Value::Null,
-                "profiles": profiles,
-            });
-            println!("{}", serde_json::to_string_pretty(&payload)?);
-        } else {
-            println!("Built-in profiles:");
-            for name in profiles {
-                println!("  {name}");
-            }
+fn run_profile_list_local(json: bool) -> Result<(), Box<dyn Error>> {
+    let cfg = Config::default_builtin();
+    let profiles: Vec<String> = cfg.profiles.keys().cloned().collect();
+    if json {
+        let payload = serde_json::json!({
+            "active_profile": serde_json::Value::Null,
+            "profiles": profiles,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!("Built-in profiles:");
+        for name in profiles {
+            println!("  {name}");
         }
-        return Ok(());
     }
+    Ok(())
+}
 
-    let proxy = connect_daemon(cli.session_bus)?;
-    let profiles = proxy
-        .list_profiles()
-        .map_err(|err| wrap_dbus_err("ListProfiles", err))?;
-    let active = proxy
-        .get_active_profile()
-        .map_err(|err| wrap_dbus_err("GetActiveProfile", err))?;
+fn run_dbus_profile_list(client: &dyn DaemonClient, json: bool) -> Result<(), Box<dyn Error>> {
+    let profiles = client.list_profiles()?;
+    let active = client.get_active_profile()?;
 
-    if cli.json {
+    if json {
         let payload = serde_json::json!({
             "active_profile": active,
             "profiles": profiles,
@@ -681,6 +733,114 @@ fn run_profile_list(cli: &Cli) -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+fn mutating_dbus_command_name(cmd: &Commands) -> Option<&'static str> {
+    match cmd {
+        Commands::Apply { .. } => Some("apply"),
+        Commands::Profile {
+            action: ProfileAction::Set { .. },
+        } => Some("profile set"),
+        Commands::SafeMode {
+            action: SafeModeAction::Clear,
+        } => Some("safe-mode clear"),
+        Commands::Confirm => Some("confirm"),
+        Commands::Save => Some("save"),
+        Commands::Revert => Some("revert"),
+        Commands::Status
+        | Commands::Profile {
+            action: ProfileAction::List,
+        }
+        | Commands::SafeMode {
+            action: SafeModeAction::Status,
+        }
+        | Commands::Bench { .. } => None,
+    }
+}
+
+fn reject_read_only_or_dry_run_for_dbus(
+    cli: &Cli,
+    command_name: &str,
+) -> Result<(), Box<dyn Error>> {
+    if cli.read_only || cli.dry_run {
+        let flag = if cli.read_only {
+            "--read-only"
+        } else {
+            "--dry-run"
+        };
+        return Err(format!(
+            "'{command_name}' cannot run with {flag} in D-Bus mode because linvoltd only performs live operations over D-Bus; pass --mock or --direct --dry-run / --read-only instead"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn run_dbus_command(cli: &Cli, client: &dyn DaemonClient) -> Result<(), Box<dyn Error>> {
+    if let Some(cmd_name) = mutating_dbus_command_name(&cli.command) {
+        reject_read_only_or_dry_run_for_dbus(cli, cmd_name)?;
+    }
+
+    match &cli.command {
+        Commands::Status => run_dbus_status(client, cli.json),
+        Commands::Apply {
+            profile,
+            config,
+            allow_lock,
+            no_confirm,
+        } => run_dbus_apply(
+            client,
+            profile,
+            config.clone(),
+            *allow_lock,
+            *no_confirm,
+            cli.json,
+        ),
+        Commands::Profile { action } => match action {
+            ProfileAction::List => run_dbus_profile_list(client, cli.json),
+            ProfileAction::Set { name, allow_lock } => {
+                run_dbus_profile_set(client, name, *allow_lock, cli.json)
+            }
+        },
+        Commands::SafeMode { action } => match action {
+            SafeModeAction::Status => {
+                let active = client.get_safe_mode()?;
+                if cli.json {
+                    let payload = serde_json::json!({ "safe_mode": active });
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                } else {
+                    println!("Safe Mode: {}", if active { "ACTIVE" } else { "inactive" });
+                }
+                Ok(())
+            }
+            SafeModeAction::Clear => {
+                client.clear_safe_mode()?;
+                if cli.json {
+                    let payload = serde_json::json!({
+                        "status": "ok",
+                        "safe_mode": false,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                } else {
+                    println!("Safe Mode cleared.");
+                }
+                Ok(())
+            }
+        },
+        Commands::Confirm => {
+            client.confirm_apply()?;
+            print_action_ok("confirm", "Pending profile apply confirmed.", cli.json)
+        }
+        Commands::Save => {
+            client.save_active_profile()?;
+            print_action_ok("save", "Active profile saved to configuration.", cli.json)
+        }
+        Commands::Revert => {
+            client.revert()?;
+            print_action_ok("revert", "Reverted to previous profile.", cli.json)
+        }
+        Commands::Bench { .. } => unreachable!("bench is dispatched before D-Bus routing"),
+    }
 }
 
 fn require_daemon_mode(cli: &Cli, command_name: &str) -> Result<(), Box<dyn Error>> {
@@ -786,97 +946,42 @@ fn run_bench(
 }
 
 fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
-    match &cli.command {
-        Commands::Status => match build_backend(cli) {
-            Some(backend) => run_status(&*backend, cli.json),
-            None => run_dbus_status(cli.session_bus, cli.json),
-        },
-        Commands::Apply {
-            profile,
-            config,
-            allow_lock,
-            no_confirm,
-        } => match build_backend(cli) {
-            Some(backend) => {
+    if let Commands::Bench { threads, preset } = &cli.command {
+        return run_bench(*threads, *preset, cli.json);
+    }
+
+    if let Some(backend) = build_backend(cli) {
+        return match &cli.command {
+            Commands::Status => run_status(&*backend, cli.json),
+            Commands::Apply {
+                profile,
+                config,
+                allow_lock,
+                ..
+            } => {
                 enforce_direct_write_guard_if_needed(cli)?;
                 run_apply(&*backend, profile, config.clone(), *allow_lock, cli.json)
             }
-            None => run_dbus_apply(
-                cli.session_bus,
-                profile,
-                config.clone(),
-                *allow_lock,
-                *no_confirm,
-                cli.json,
-            ),
-        },
-        Commands::Profile { action } => match action {
-            ProfileAction::List => run_profile_list(cli),
-            ProfileAction::Set { name, allow_lock } => match build_backend(cli) {
-                Some(backend) => {
+            Commands::Profile { action } => match action {
+                ProfileAction::List => run_profile_list_local(cli.json),
+                ProfileAction::Set { name, allow_lock } => {
                     enforce_direct_write_guard_if_needed(cli)?;
                     run_apply(&*backend, name, None, *allow_lock, cli.json)
                 }
-                None => run_dbus_profile_set(cli.session_bus, name, *allow_lock, cli.json),
             },
-        },
-        Commands::SafeMode { action } => {
-            require_daemon_mode(cli, "safe-mode")?;
-            let proxy = connect_daemon(cli.session_bus)?;
-            match action {
-                SafeModeAction::Status => {
-                    let active = proxy
-                        .get_safe_mode()
-                        .map_err(|err| wrap_dbus_err("GetSafeMode", err))?;
-                    if cli.json {
-                        let payload = serde_json::json!({ "safe_mode": active });
-                        println!("{}", serde_json::to_string_pretty(&payload)?);
-                    } else {
-                        println!("Safe Mode: {}", if active { "ACTIVE" } else { "inactive" });
-                    }
-                    Ok(())
-                }
-                SafeModeAction::Clear => {
-                    proxy
-                        .clear_safe_mode()
-                        .map_err(|err| wrap_dbus_err("ClearSafeMode", err))?;
-                    if cli.json {
-                        let payload = serde_json::json!({
-                            "status": "ok",
-                            "safe_mode": false,
-                        });
-                        println!("{}", serde_json::to_string_pretty(&payload)?);
-                    } else {
-                        println!("Safe Mode cleared.");
-                    }
-                    Ok(())
-                }
-            }
-        }
-        Commands::Confirm => {
-            require_daemon_mode(cli, "confirm")?;
-            let proxy = connect_daemon(cli.session_bus)?;
-            proxy
-                .confirm_apply()
-                .map_err(|err| wrap_dbus_err("ConfirmApply", err))?;
-            print_action_ok("confirm", "Pending profile apply confirmed.", cli.json)
-        }
-        Commands::Save => {
-            require_daemon_mode(cli, "save")?;
-            let proxy = connect_daemon(cli.session_bus)?;
-            proxy
-                .save_active_profile()
-                .map_err(|err| wrap_dbus_err("SaveActiveProfile", err))?;
-            print_action_ok("save", "Active profile saved to configuration.", cli.json)
-        }
-        Commands::Revert => {
-            require_daemon_mode(cli, "revert")?;
-            let proxy = connect_daemon(cli.session_bus)?;
-            proxy.revert().map_err(|err| wrap_dbus_err("Revert", err))?;
-            print_action_ok("revert", "Reverted to previous profile.", cli.json)
-        }
-        Commands::Bench { threads, preset } => run_bench(*threads, *preset, cli.json),
+            Commands::SafeMode { .. } => require_daemon_mode(cli, "safe-mode"),
+            Commands::Confirm => require_daemon_mode(cli, "confirm"),
+            Commands::Save => require_daemon_mode(cli, "save"),
+            Commands::Revert => require_daemon_mode(cli, "revert"),
+            Commands::Bench { .. } => unreachable!(),
+        };
     }
+
+    if let Some(cmd_name) = mutating_dbus_command_name(&cli.command) {
+        reject_read_only_or_dry_run_for_dbus(cli, cmd_name)?;
+    }
+    let proxy = connect_daemon(cli.session_bus)?;
+    run_dbus_command(cli, &proxy)
 }
 
 fn main() {
@@ -898,8 +1003,144 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     use super::*;
+
+    struct MockDaemonClient {
+        calls: Mutex<Vec<String>>,
+        safe_mode: bool,
+        active_profile: String,
+        profiles: Vec<String>,
+    }
+
+    impl MockDaemonClient {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                safe_mode: true,
+                active_profile: "Balanced".to_string(),
+                profiles: vec![
+                    "Balanced".to_string(),
+                    "Battery".to_string(),
+                    "Default".to_string(),
+                    "Performance".to_string(),
+                ],
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().expect("mock calls lock").clone()
+        }
+
+        fn record(&self, call: impl Into<String>) {
+            self.calls
+                .lock()
+                .expect("mock calls lock")
+                .push(call.into());
+        }
+
+        fn sample_apply_report_json() -> String {
+            serde_json::to_string(&ApplyReport {
+                fivr: Vec::new(),
+                msr_plans: Vec::new(),
+                sysfs_plans: Vec::new(),
+            })
+            .expect("serialize sample ApplyReport")
+        }
+
+        fn sample_status_json(&self) -> String {
+            let mock = MockBackend::new_i5_13450hx(AccessMode::ReadWrite);
+            let mut meter = PowerMeter::new();
+            let telemetry = TelemetrySnapshot::capture(&mock, &mut meter);
+            serde_json::json!({
+                "safe_mode": self.safe_mode,
+                "active_profile": self.active_profile,
+                "dirty": false,
+                "watchdog": {
+                    "active": false,
+                    "remaining_secs": 0
+                },
+                "hardware": {
+                    "access_mode": AccessMode::ReadWrite,
+                    "msr_access": MsrAccess::Available,
+                    "fivr": [],
+                    "tpl": serde_json::Value::Null,
+                    "thermal": serde_json::Value::Null,
+                    "hwp": serde_json::Value::Null,
+                    "telemetry": telemetry,
+                    "notes": []
+                }
+            })
+            .to_string()
+        }
+    }
+
+    impl DaemonClient for MockDaemonClient {
+        fn get_status_json(&self) -> Result<String, Box<dyn Error>> {
+            self.record("get_status_json");
+            Ok(self.sample_status_json())
+        }
+
+        fn list_profiles(&self) -> Result<Vec<String>, Box<dyn Error>> {
+            self.record("list_profiles");
+            Ok(self.profiles.clone())
+        }
+
+        fn get_active_profile(&self) -> Result<String, Box<dyn Error>> {
+            self.record("get_active_profile");
+            Ok(self.active_profile.clone())
+        }
+
+        fn get_safe_mode(&self) -> Result<bool, Box<dyn Error>> {
+            self.record("get_safe_mode");
+            Ok(self.safe_mode)
+        }
+
+        fn set_profile(&self, name: &str, allow_lock: bool) -> Result<String, Box<dyn Error>> {
+            self.record(format!("set_profile:{name}:allow_lock={allow_lock}"));
+            Ok(Self::sample_apply_report_json())
+        }
+
+        fn apply_profile_json(
+            &self,
+            _profile_json: &str,
+            allow_lock: bool,
+            with_watchdog: bool,
+        ) -> Result<String, Box<dyn Error>> {
+            self.record(format!(
+                "apply_profile_json:allow_lock={allow_lock}:with_watchdog={with_watchdog}"
+            ));
+            Ok(Self::sample_apply_report_json())
+        }
+
+        fn confirm_apply(&self) -> Result<(), Box<dyn Error>> {
+            self.record("confirm_apply");
+            Ok(())
+        }
+
+        fn save_active_profile(&self) -> Result<(), Box<dyn Error>> {
+            self.record("save_active_profile");
+            Ok(())
+        }
+
+        fn revert(&self) -> Result<(), Box<dyn Error>> {
+            self.record("revert");
+            Ok(())
+        }
+
+        fn clear_safe_mode(&self) -> Result<(), Box<dyn Error>> {
+            self.record("clear_safe_mode");
+            Ok(())
+        }
+    }
+
+    fn parse_cli(args: &[&str]) -> Cli {
+        let mut full = Vec::with_capacity(args.len() + 1);
+        full.push("linvolt-cli");
+        full.extend_from_slice(args);
+        Cli::try_parse_from(full).expect("valid test CLI args")
+    }
 
     #[test]
     fn direct_write_guard_skips_dbus_check_for_read_only_and_dry_run() {
@@ -945,35 +1186,117 @@ mod tests {
 
     #[test]
     fn daemon_status_view_deserializes_linvoltd_json_shape() {
-        let mock = MockBackend::new_i5_13450hx(AccessMode::ReadWrite);
-        let mut meter = PowerMeter::new();
-        let telemetry = TelemetrySnapshot::capture(&mock, &mut meter);
-        let payload = serde_json::json!({
-            "safe_mode": false,
-            "active_profile": "Balanced",
-            "dirty": true,
-            "watchdog": {
-                "active": true,
-                "remaining_secs": 12
-            },
-            "hardware": {
-                "access_mode": AccessMode::ReadWrite,
-                "msr_access": MsrAccess::Available,
-                "fivr": [],
-                "tpl": serde_json::Value::Null,
-                "thermal": serde_json::Value::Null,
-                "hwp": serde_json::Value::Null,
-                "telemetry": telemetry,
-                "notes": ["sample note"]
-            }
-        });
-        let raw = serde_json::to_string(&payload).unwrap();
+        let mock_client = MockDaemonClient::new();
+        let raw = mock_client.sample_status_json();
         let parsed: DaemonStatusView = serde_json::from_str(&raw).unwrap();
-        assert!(!parsed.safe_mode);
+        assert!(parsed.safe_mode);
         assert_eq!(parsed.active_profile, "Balanced");
-        assert!(parsed.dirty);
-        assert!(parsed.watchdog.active);
-        assert_eq!(parsed.watchdog.remaining_secs, 12);
-        assert_eq!(parsed.hardware.notes, vec!["sample note"]);
+        assert!(!parsed.dirty);
+        assert!(!parsed.watchdog.active);
+        assert_eq!(parsed.watchdog.remaining_secs, 0);
+    }
+
+    #[test]
+    fn dbus_mode_rejects_read_only_and_dry_run_on_mutating_commands_with_zero_rpcs() {
+        let mutating_invocations: [&[&str]; 6] = [
+            &["apply", "--profile", "Performance"],
+            &["profile", "set", "Performance"],
+            &["safe-mode", "clear"],
+            &["confirm"],
+            &["save"],
+            &["revert"],
+        ];
+
+        for flag in ["--read-only", "--dry-run"] {
+            for cmd in mutating_invocations {
+                let mut args = vec![flag];
+                args.extend_from_slice(cmd);
+                let cli = parse_cli(&args);
+                let client = MockDaemonClient::new();
+                let err = run_dbus_command(&cli, &client)
+                    .expect_err("expected rejection of read-only/dry-run in D-Bus mode");
+                let msg = err.to_string();
+                assert!(msg.contains(flag), "expected {flag} in '{msg}'");
+                assert!(msg.contains("linvoltd"), "expected linvoltd in '{msg}'");
+                assert!(msg.contains("--mock"), "expected --mock in '{msg}'");
+                assert!(msg.contains("--direct"), "expected --direct in '{msg}'");
+                assert!(
+                    client.calls().is_empty(),
+                    "expected zero RPC calls for {args:?}, got {:?}",
+                    client.calls()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dbus_client_success_paths_invoke_expected_rpcs() {
+        let client = MockDaemonClient::new();
+
+        run_dbus_command(&parse_cli(&["status"]), &client).unwrap();
+        run_dbus_command(&parse_cli(&["--json", "status"]), &client).unwrap();
+        run_dbus_command(&parse_cli(&["profile", "list"]), &client).unwrap();
+        run_dbus_command(&parse_cli(&["--json", "profile", "list"]), &client).unwrap();
+        run_dbus_command(
+            &parse_cli(&["profile", "set", "Performance", "--allow-lock"]),
+            &client,
+        )
+        .unwrap();
+        run_dbus_command(&parse_cli(&["safe-mode", "status"]), &client).unwrap();
+        run_dbus_command(&parse_cli(&["--json", "safe-mode", "clear"]), &client).unwrap();
+        run_dbus_command(&parse_cli(&["confirm"]), &client).unwrap();
+        run_dbus_command(&parse_cli(&["save"]), &client).unwrap();
+        run_dbus_command(&parse_cli(&["revert"]), &client).unwrap();
+        run_dbus_command(&parse_cli(&["apply", "--profile", "Battery"]), &client).unwrap();
+
+        let cfg_path = std::env::temp_dir().join(format!(
+            "linvolt_cli_dbus_apply_{}.toml",
+            std::process::id()
+        ));
+        let cfg = Config::default_builtin();
+        std::fs::write(&cfg_path, toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        let cfg_str = cfg_path.to_string_lossy().into_owned();
+
+        run_dbus_command(
+            &parse_cli(&["apply", "--profile", "Balanced", "--config", &cfg_str]),
+            &client,
+        )
+        .unwrap();
+        run_dbus_command(
+            &parse_cli(&[
+                "--json",
+                "apply",
+                "--profile",
+                "Balanced",
+                "--config",
+                &cfg_str,
+                "--allow-lock",
+                "--no-confirm",
+            ]),
+            &client,
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&cfg_path);
+
+        assert_eq!(
+            client.calls(),
+            vec![
+                "get_status_json",
+                "get_status_json",
+                "list_profiles",
+                "get_active_profile",
+                "list_profiles",
+                "get_active_profile",
+                "set_profile:Performance:allow_lock=true",
+                "get_safe_mode",
+                "clear_safe_mode",
+                "confirm_apply",
+                "save_active_profile",
+                "revert",
+                "set_profile:Battery:allow_lock=false",
+                "apply_profile_json:allow_lock=false:with_watchdog=true",
+                "apply_profile_json:allow_lock=true:with_watchdog=false",
+            ]
+        );
     }
 }

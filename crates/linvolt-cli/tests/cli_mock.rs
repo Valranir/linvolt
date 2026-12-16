@@ -379,3 +379,37 @@ fn offline_dbus_emits_clear_error_and_valid_json_when_json_flag_set() {
         );
     }
 }
+
+#[test]
+fn dbus_mode_rejects_read_only_and_dry_run_before_connecting() {
+    let env = [(
+        "DBUS_SESSION_BUS_ADDRESS",
+        "unix:path=/nonexistent-linvolt-test-bus",
+    )];
+
+    let mutating_cmds: [&[&str]; 6] = [
+        &["apply", "--profile", "Performance"],
+        &["profile", "set", "Performance"],
+        &["safe-mode", "clear"],
+        &["confirm"],
+        &["save"],
+        &["revert"],
+    ];
+
+    for flag in ["--read-only", "--dry-run"] {
+        for cmd in mutating_cmds {
+            let mut args = vec!["--session-bus", "--json", flag];
+            args.extend_from_slice(cmd);
+            let out = run_cli_with_env(&args, &env);
+            assert!(!out.status.success(), "expected non-zero exit for {args:?}");
+            let json: Value =
+                serde_json::from_slice(&out.stdout).expect("stdout must be valid JSON error");
+            assert_eq!(json["status"], "error");
+            let err = json["error"].as_str().unwrap_or("");
+            assert!(
+                err.contains(flag) && err.contains("--mock") && err.contains("--direct"),
+                "expected clear read-only/dry-run rejection for {args:?}, got: {err}"
+            );
+        }
+    }
+}
