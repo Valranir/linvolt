@@ -1,8 +1,21 @@
-# `linvolt`
+# ⚡ linvolt — Hardware-Safe Intel CPU Tuning Suite for Linux
 
-**Hardware-safe Intel CPU voltage (FIVR), power limit (TPL/RAPL/MMIO), throttling, Speed Shift HWP, and telemetry suite for Linux — written in Rust with a native GTK4 + Libadwaita GUI.**
+**Direct, auditable Intel CPU voltage (FIVR), power limit (TPL/RAPL/MMIO), throttling, and telemetry control — built in Rust with a native GTK4 + Libadwaita desktop GUI.**
 
-`linvolt` provides direct, auditable control over Intel MSRs and Linux `powercap`/`cpufreq` interfaces without shelling out to external wrapper scripts, backed by a Polkit-gated system daemon, crash-safe boot guard, and an unprivileged desktop UI.
+*No external wrapper scripts, no root GUI. Powered by a **Polkit-gated systemd daemon**, **crash-safe boot guard**, **15s confirm watchdog**, and a **deterministic TS-Bench stability engine**.*
+
+**FIVR Undervolting • TPL & MMIO Clamp • BD PROCHOT & TjMax • Hybrid P/E-Core HWP • Live Limit Reasons • TS-Bench • 100% Rust**
+
+---
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue?style=flat&logo=gnu&logoColor=white" alt="License: GPL-3.0-or-later" /></a>
+  <img src="https://img.shields.io/badge/Rust-100%25-dea584?style=flat&logo=rust&logoColor=white" alt="100% Rust" />
+  <img src="https://img.shields.io/badge/GUI-GTK4%20%2B%20Libadwaita-4a86cf?style=flat&logo=gtk&logoColor=white" alt="GTK4 + Libadwaita" />
+  <img src="https://img.shields.io/badge/Platform-Linux%20x86__64-fcc624?style=flat&logo=linux&logoColor=black" alt="Linux x86_64" />
+  <img src="https://img.shields.io/badge/Privilege-D--Bus%20%2B%20Polkit-2ea44f?style=flat" alt="D-Bus + Polkit" />
+  <img src="https://img.shields.io/badge/NixOS-Module%20Included-5277c3?style=flat&logo=nixos&logoColor=white" alt="NixOS Module Included" />
+</p>
 
 ---
 
@@ -14,7 +27,7 @@
 |---|---|
 | `linvolt-core` | Pure Rust hardware logic, `HardwareBackend` trait, `MockBackend` & `LinuxBackend`, MSR/RAPL/HWP bit-packing, safety guardrails, TOML config schema, telemetry, and TS-Bench engine. |
 | `linvoltd` | Privileged systemd daemon exposing `org.linvolt.Daemon1` (`/org/linvolt/Daemon1`) over system D-Bus, gated by Polkit, with UPower AC/battery switching, `systemd-logind` resume restoration, crash-safe boot guard, and baseline capture. |
-| `linvolt-cli` | CLI client (`status`, `apply`, `profile`, `safe-mode`, `confirm`, `save`, `revert`, `bench`) supporting D-Bus daemon mode, `--mock`, root-only `--direct`, `--read-only`, `--dry-run`, and `--json`. |
+| `linvolt-cli` | CLI client (`status`, `set`, `apply`, `profile`, `safe-mode`, `confirm`, `save`, `revert`, `bench`) supporting D-Bus daemon mode, `--mock`, root-only `--direct`, `--read-only`, `--dry-run`, and `--json`. |
 | `linvolt-gui` | Unprivileged GTK4 + Libadwaita desktop client (`org.linvolt.Linvolt`) communicating with `linvoltd` over D-Bus, with `--mock` mode for hardware-free UI preview. |
 
 ---
