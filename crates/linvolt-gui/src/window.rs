@@ -12,8 +12,10 @@ use libadwaita::prelude::*;
 use linvolt_core::config::Profile;
 
 use crate::client::{GuiClient, GuiSnapshot};
+use crate::views::benchmark::BenchmarkView;
 use crate::views::dashboard::DashboardView;
 use crate::views::fivr::FivrView;
+use crate::views::throttling::ThrottlingView;
 use crate::views::tpl::TplView;
 use crate::STYLE_CSS;
 
@@ -104,6 +106,8 @@ struct WindowController {
     dashboard_view: DashboardView,
     fivr_view: FivrView,
     tpl_view: TplView,
+    throttling_view: ThrottlingView,
+    benchmark_view: BenchmarkView,
 }
 
 impl WindowController {
@@ -136,12 +140,15 @@ impl WindowController {
             let draft_ref = self.draft_profile.borrow();
             self.fivr_view.sync_from_draft(&draft_ref);
             self.tpl_view.sync_from_draft(&draft_ref, snap.tpl.as_ref());
+            self.throttling_view.sync_from_draft(&draft_ref, snap);
         }
         *self.last_active_profile.borrow_mut() = snap.active_profile.clone();
         self.last_dirty.set(snap.dirty);
 
         self.fivr_view.update(snap);
         self.tpl_view.update(snap);
+        self.throttling_view.update(snap);
+        self.benchmark_view.record_telemetry(&snap.telemetry);
         self.sync_profile_dropdown(snap);
         self.sync_status_pill(snap);
 
@@ -408,26 +415,14 @@ pub fn build_main_window(
     };
     let fivr_view = FivrView::new(Rc::clone(&draft_profile));
     let tpl_view = TplView::new(Rc::clone(&draft_profile));
+    let throttling_view = ThrottlingView::new(Rc::clone(&draft_profile));
+    let benchmark_view = BenchmarkView::new();
 
     stack.add_named(dashboard_view.widget(), Some("dashboard"));
     stack.add_named(fivr_view.widget(), Some("voltage"));
     stack.add_named(tpl_view.widget(), Some("power"));
-    stack.add_named(
-        &build_placeholder_page(
-            "preferences-system-symbolic",
-            "Throttling & HWP",
-            "PROCHOT thermal offset and Speed Shift (HWP EPP / frequency bounds) will be configured here.",
-        ),
-        Some("thermal"),
-    );
-    stack.add_named(
-        &build_placeholder_page(
-            "media-playback-start-symbolic",
-            "Benchmark",
-            "Deterministic CPU workload benchmark for stability verification will appear here.",
-        ),
-        Some("benchmark"),
-    );
+    stack.add_named(throttling_view.widget(), Some("thermal"));
+    stack.add_named(benchmark_view.widget(), Some("benchmark"));
     stack.add_named(
         &build_placeholder_page(
             "security-high-symbolic",
@@ -508,6 +503,8 @@ pub fn build_main_window(
         dashboard_view,
         fivr_view,
         tpl_view,
+        throttling_view,
+        benchmark_view,
     };
     *controller_slot.borrow_mut() = Some(controller.clone());
 

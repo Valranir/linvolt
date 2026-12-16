@@ -1,0 +1,663 @@
+//! TS-Bench deterministic CPU benchmark view with live progress and peak telemetry tracking.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+use gtk4::glib;
+use gtk4::prelude::*;
+use libadwaita as adw;
+use libadwaita::prelude::*;
+use linvolt_core::bench::{run_benchmark, BenchConfig, BenchPreset, BenchResult};
+use linvolt_core::telemetry::TelemetrySnapshot;
+
+const WORKLOAD_LABELS: [&str; 3] = ["Quick (8M)", "Standard (64M)", "Extended (256M)"];
+const POLL_INTERVAL_MS: u64 = 80;
+
+enum BenchMsg {
+    Progress(f32),
+    Finished(BenchResult),
+}
+
+/// Tracks active benchmark execution, peak telemetry, observed throttling, and previous run timing.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BenchRunTracker {
+    pub running: bool,
+    pub peak_power_w: Option<f64>,
+    pub peak_temp_c: Option<f64>,
+    pub observed_limits: Vec<&'static str>,
+    pub last_elapsed_secs: Option<f64>,
+}
+
+impl BenchRunTracker {
+    /// Creates an idle [`BenchRunTracker`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resets per-run peak telemetry and marks a benchmark run as active.
+    pub fn begin_run(&mut self) {
+        self.running = true;
+        self.peak_power_w = None;
+        self.peak_temp_c = None;
+        self.observed_limits.clear();
+    }
+
+    /// Finalizes a benchmark run, returning the formatted delta against the previous completed run.
+    pub fn finish_run(&mut self, elapsed_secs: f64, cancelled: bool) -> String {
+        self.running = false;
+        if cancelled {
+            return match self.last_elapsed_secs {
+                Some(prev) if prev.is_finite() && prev > 0.0 => {
+                    format!("Cancelled (previous: {prev:.2} s)")
+                }
+                _ => "Cancelled".to_string(),
+            };
+        }
+        let delta = format_run_delta(elapsed_secs, self.last_elapsed_secs);
+        if elapsed_secs.is_finite() && elapsed_secs >= 0.0 {
+            self.last_elapsed_secs = Some(elapsed_secs);
+        }
+        delta
+    }
+
+    /// Captures peak power, peak temperature, and active/latched limit reasons while running.
+    pub fn record_sample(&mut self, telemetry: &TelemetrySnapshot) {
+        if !self.running {
+            return;
+        }
+
+        if let Some(power_w) = telemetry.package_power_w.filter(|w| w.is_finite()) {
+            self.peak_power_w = Some(self.peak_power_w.map_or(power_w, |p| p.max(power_w)));
+        }
+
+        let sample_temp = telemetry
+            .package_temp_c
+            .filter(|t| t.is_finite())
+            .or_else(|| {
+                telemetry
+                    .core_temps_c
+                    .iter()
+                    .copied()
+                    .filter(|t| t.is_finite())
+                    .reduce(f64::max)
+            });
+        if let Some(temp_c) = sample_temp {
+            self.peak_temp_c = Some(self.peak_temp_c.map_or(temp_c, |p| p.max(temp_c)));
+        }
+
+        if let Some(ref lr) = telemetry.limit_reasons {
+            for (label, flag) in [
+                ("THERMAL", lr.thermal),
+                ("PROCHOT", lr.prochot),
+                ("PL1", lr.pl1),
+                ("PL2", lr.pl2),
+                ("EDP / OTHER", lr.edp_other),
+                ("VR THERMAL", lr.vr_thermal),
+            ] {
+                if (flag.active || flag.latched) && !self.observed_limits.contains(&label) {
+                    self.observed_limits.push(label);
+                }
+            }
+        }
+    }
+}
+
+/// Formats elapsed time comparison against a previous completed benchmark run.
+pub fn format_run_delta(curr_secs: f64, prev_secs: Option<f64>) -> String {
+    if !curr_secs.is_finite() || curr_secs < 0.0 {
+        return "--".to_string();
+    }
+    let Some(prev) = prev_secs.filter(|p| p.is_finite() && *p > 0.0) else {
+        return "-- (first run)".to_string();
+    };
+    let diff = curr_secs - prev;
+    let pct = (diff / prev) * 100.0;
+    format!("{diff:+.2} s ({pct:+.1}% vs {prev:.2} s)")
+}
+
+fn preset_from_index(idx: u32) -> BenchPreset {
+    match idx {
+        0 => BenchPreset::Quick,
+        1 => BenchPreset::Standard,
+        _ => BenchPreset::Extended,
+    }
+}
+
+/// Interactive TS-Bench benchmark view with live worker progress and peak telemetry summary.
+#[derive(Clone)]
+pub struct BenchmarkView {
+    root: gtk4::ScrolledWindow,
+    tracker: Rc<RefCell<BenchRunTracker>>,
+    cancel_flag: Rc<RefCell<Option<Arc<AtomicBool>>>>,
+    threads_row: adw::SpinRow,
+    workload_row: adw::ComboRow,
+    execution_row: adw::ActionRow,
+    start_stop_btn: gtk4::Button,
+    progress_bar: gtk4::ProgressBar,
+    elapsed_label: gtk4::Label,
+    errors_badge: gtk4::Label,
+    delta_label: gtk4::Label,
+    checksum_label: gtk4::Label,
+    peak_power_label: gtk4::Label,
+    peak_temp_label: gtk4::Label,
+    throttling_label: gtk4::Label,
+}
+
+impl Default for BenchmarkView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BenchmarkView {
+    /// Builds the TS-Bench benchmark view.
+    pub fn new() -> Self {
+        let tracker = Rc::new(RefCell::new(BenchRunTracker::new()));
+        let cancel_flag = Rc::new(RefCell::new(None));
+
+        let max_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1);
+
+        let container = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(18)
+            .margin_top(24)
+            .margin_bottom(24)
+            .margin_start(18)
+            .margin_end(18)
+            .build();
+
+        // 1. Configuration PreferencesGroup
+        let config_group = adw::PreferencesGroup::builder()
+            .title("TS-Bench Configuration")
+            .description(
+                "Deterministic dual-pass CPU stability test for verifying undervolt integrity.",
+            )
+            .build();
+
+        let threads_adj =
+            gtk4::Adjustment::new(max_threads as f64, 1.0, max_threads as f64, 1.0, 2.0, 0.0);
+        let threads_row = adw::SpinRow::new(Some(&threads_adj), 1.0, 0);
+        threads_row.set_title("Worker Threads");
+        threads_row.set_subtitle(&format!(
+            "Number of concurrent benchmark threads (1 – {max_threads})"
+        ));
+        threads_row.set_numeric(true);
+
+        let workload_model = gtk4::StringList::new(&WORKLOAD_LABELS);
+        let workload_row = adw::ComboRow::builder()
+            .title("Workload")
+            .subtitle("Compute iterations per worker thread")
+            .model(&workload_model)
+            .selected(0)
+            .build();
+
+        let start_stop_btn = gtk4::Button::builder()
+            .label("Start Benchmark")
+            .valign(gtk4::Align::Center)
+            .css_classes(["suggested-action"])
+            .build();
+
+        let execution_row = adw::ActionRow::builder()
+            .title("Benchmark Execution")
+            .subtitle("Ready to run dual-pass integrity verification")
+            .build();
+        execution_row.add_suffix(&start_stop_btn);
+
+        config_group.add(&threads_row);
+        config_group.add(&workload_row);
+        config_group.add(&execution_row);
+        container.append(&config_group);
+
+        // 2. Progress & Results card
+        let progress_card = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .css_classes(["card"])
+            .build();
+        let progress_inner = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(14)
+            .margin_top(18)
+            .margin_bottom(18)
+            .margin_start(18)
+            .margin_end(18)
+            .build();
+
+        let progress_header = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(12)
+            .build();
+        let progress_title = gtk4::Label::builder()
+            .label("Progress & Integrity")
+            .xalign(0.0)
+            .hexpand(true)
+            .css_classes(["heading"])
+            .build();
+        let errors_badge = gtk4::Label::builder()
+            .label("0 Errors")
+            .valign(gtk4::Align::Center)
+            .css_classes(["badge-clear", "metric-healthy"])
+            .build();
+        progress_header.append(&progress_title);
+        progress_header.append(&errors_badge);
+
+        let progress_bar = gtk4::ProgressBar::builder()
+            .fraction(0.0)
+            .show_text(true)
+            .text("0%")
+            .build();
+
+        let results_flow = gtk4::FlowBox::builder()
+            .homogeneous(true)
+            .min_children_per_line(1)
+            .max_children_per_line(3)
+            .column_spacing(12)
+            .row_spacing(12)
+            .selection_mode(gtk4::SelectionMode::None)
+            .build();
+
+        let (elapsed_box, elapsed_label) = build_stat_cell("Elapsed Time", "-- s", &["title-1"]);
+        let (delta_box, delta_label) = build_stat_cell("Previous Run Delta", "-- (first run)", &[]);
+        let (checksum_box, checksum_label) = build_stat_cell("Checksum", "--", &["dim-label"]);
+
+        results_flow.insert(&elapsed_box, -1);
+        results_flow.insert(&delta_box, -1);
+        results_flow.insert(&checksum_box, -1);
+
+        progress_inner.append(&progress_header);
+        progress_inner.append(&progress_bar);
+        progress_inner.append(&results_flow);
+        progress_card.append(&progress_inner);
+        container.append(&progress_card);
+
+        // 3. Peak Telemetry card
+        let peak_card = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .css_classes(["card"])
+            .build();
+        let peak_inner = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(12)
+            .margin_top(18)
+            .margin_bottom(18)
+            .margin_start(18)
+            .margin_end(18)
+            .build();
+
+        let peak_title = gtk4::Label::builder()
+            .label("Peak Telemetry During Run")
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .build();
+
+        let peak_flow = gtk4::FlowBox::builder()
+            .homogeneous(true)
+            .min_children_per_line(1)
+            .max_children_per_line(3)
+            .column_spacing(12)
+            .row_spacing(12)
+            .selection_mode(gtk4::SelectionMode::None)
+            .build();
+
+        let (power_box, peak_power_label) =
+            build_stat_cell("Peak Power", "-- W", &["title-1", "metric-power"]);
+        let (temp_box, peak_temp_label) =
+            build_stat_cell("Peak Temp", "-- °C", &["title-1", "metric-temp"]);
+        let (limits_box, throttling_label) =
+            build_stat_cell("Throttling Observed", "None", &["metric-healthy"]);
+
+        peak_flow.insert(&power_box, -1);
+        peak_flow.insert(&temp_box, -1);
+        peak_flow.insert(&limits_box, -1);
+
+        peak_inner.append(&peak_title);
+        peak_inner.append(&peak_flow);
+        peak_card.append(&peak_inner);
+        container.append(&peak_card);
+
+        let clamp = adw::Clamp::builder()
+            .maximum_size(920)
+            .tightening_threshold(600)
+            .child(&container)
+            .build();
+
+        let root = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vexpand(true)
+            .hexpand(true)
+            .child(&clamp)
+            .build();
+
+        let view = Self {
+            root,
+            tracker,
+            cancel_flag,
+            threads_row,
+            workload_row,
+            execution_row,
+            start_stop_btn,
+            progress_bar,
+            elapsed_label,
+            errors_badge,
+            delta_label,
+            checksum_label,
+            peak_power_label,
+            peak_temp_label,
+            throttling_label,
+        };
+        view.connect_signals();
+        view
+    }
+
+    fn connect_signals(&self) {
+        let view = self.clone();
+        self.start_stop_btn.connect_clicked(move |_| {
+            let is_running = view.tracker.borrow().running;
+            if is_running {
+                if let Some(ref cancel) = *view.cancel_flag.borrow() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                view.start_stop_btn.set_sensitive(false);
+                view.execution_row.set_subtitle("Stopping benchmark...");
+            } else {
+                view.start_benchmark();
+            }
+        });
+    }
+
+    fn start_benchmark(&self) {
+        let threads = (self.threads_row.value().round() as usize).max(1);
+        let preset = preset_from_index(self.workload_row.selected());
+        let cfg = BenchConfig { threads, preset };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self.cancel_flag.borrow_mut() = Some(Arc::clone(&cancel));
+        self.tracker.borrow_mut().begin_run();
+
+        // Update UI to running state
+        self.threads_row.set_sensitive(false);
+        self.workload_row.set_sensitive(false);
+        self.start_stop_btn.set_label("Stop");
+        self.start_stop_btn.remove_css_class("suggested-action");
+        self.start_stop_btn.add_css_class("destructive-action");
+        self.start_stop_btn.set_sensitive(true);
+        self.execution_row
+            .set_subtitle(&format!("Running on {threads} thread(s)..."));
+        self.progress_bar.set_fraction(0.0);
+        self.progress_bar.set_text(Some("0%"));
+        self.elapsed_label.set_text("0.00 s");
+        self.checksum_label.set_text("--");
+        set_errors_badge(&self.errors_badge, 0);
+        self.refresh_peak_labels();
+
+        let (tx, rx) = mpsc::channel::<BenchMsg>();
+        let tx_progress = tx.clone();
+        let cancel_worker = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            let result = run_benchmark(cfg, cancel_worker, move |p| {
+                let _ = tx_progress.send(BenchMsg::Progress(p));
+            });
+            let _ = tx.send(BenchMsg::Finished(result));
+        });
+
+        let started_at = Instant::now();
+        let view = self.clone();
+        let root_weak = self.root.downgrade();
+        glib::timeout_add_local(Duration::from_millis(POLL_INTERVAL_MS), move || {
+            let Some(_) = root_weak.upgrade() else {
+                cancel.store(true, Ordering::Relaxed);
+                return glib::ControlFlow::Break;
+            };
+
+            let mut finished: Option<BenchResult> = None;
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    BenchMsg::Progress(p) => {
+                        let frac = f64::from(p).clamp(0.0, 1.0);
+                        view.progress_bar.set_fraction(frac);
+                        view.progress_bar
+                            .set_text(Some(&format!("{:.0}%", frac * 100.0)));
+                    }
+                    BenchMsg::Finished(res) => {
+                        finished = Some(res);
+                    }
+                }
+            }
+
+            if let Some(res) = finished {
+                view.apply_finished_result(&res);
+                return glib::ControlFlow::Break;
+            }
+
+            if view.tracker.borrow().running {
+                view.elapsed_label
+                    .set_text(&format!("{:.2} s", started_at.elapsed().as_secs_f64()));
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    fn apply_finished_result(&self, res: &BenchResult) {
+        let delta_text = self
+            .tracker
+            .borrow_mut()
+            .finish_run(res.elapsed_secs, res.cancelled);
+        *self.cancel_flag.borrow_mut() = None;
+
+        if !res.cancelled {
+            self.progress_bar.set_fraction(1.0);
+            self.progress_bar.set_text(Some("100%"));
+        }
+        self.elapsed_label
+            .set_text(&format!("{:.2} s", res.elapsed_secs));
+        self.delta_label.set_text(&delta_text);
+        self.checksum_label
+            .set_text(&format!("0x{:016X}", res.checksum));
+        set_errors_badge(&self.errors_badge, res.errors);
+
+        let status_subtitle = if res.cancelled {
+            "Benchmark cancelled by user"
+        } else if res.errors == 0 {
+            "Completed with 0 integrity errors"
+        } else {
+            "Completed with computational integrity errors!"
+        };
+        self.execution_row.set_subtitle(status_subtitle);
+
+        self.threads_row.set_sensitive(true);
+        self.workload_row.set_sensitive(true);
+        self.start_stop_btn.set_label("Start Benchmark");
+        self.start_stop_btn.remove_css_class("destructive-action");
+        self.start_stop_btn.add_css_class("suggested-action");
+        self.start_stop_btn.set_sensitive(true);
+        self.refresh_peak_labels();
+    }
+
+    /// Returns the root widget for embedding inside the navigation stack.
+    pub fn widget(&self) -> &gtk4::ScrolledWindow {
+        &self.root
+    }
+
+    /// Records a 1s telemetry sample into the run tracker and updates peak cards while running.
+    pub fn record_telemetry(&self, telemetry: &TelemetrySnapshot) {
+        let is_running = {
+            let mut tracker = self.tracker.borrow_mut();
+            tracker.record_sample(telemetry);
+            tracker.running
+        };
+        if is_running {
+            self.refresh_peak_labels();
+        }
+    }
+
+    fn refresh_peak_labels(&self) {
+        let tracker = self.tracker.borrow();
+        let power_text = match tracker.peak_power_w {
+            Some(w) if w.is_finite() => format!("{w:.1} W"),
+            _ => "-- W".to_string(),
+        };
+        self.peak_power_label.set_text(&power_text);
+
+        let temp_text = match tracker.peak_temp_c {
+            Some(t) if t.is_finite() => format!("{t:.1} °C"),
+            _ => "-- °C".to_string(),
+        };
+        self.peak_temp_label.set_text(&temp_text);
+
+        for cls in ["metric-healthy", "metric-warning", "metric-danger"] {
+            self.throttling_label.remove_css_class(cls);
+        }
+        if tracker.observed_limits.is_empty() {
+            self.throttling_label.set_text("None");
+            self.throttling_label.add_css_class("metric-healthy");
+        } else {
+            self.throttling_label
+                .set_text(&tracker.observed_limits.join(", "));
+            let has_thermal = tracker
+                .observed_limits
+                .iter()
+                .any(|&s| s == "THERMAL" || s == "PROCHOT" || s == "VR THERMAL");
+            self.throttling_label.add_css_class(if has_thermal {
+                "metric-danger"
+            } else {
+                "metric-warning"
+            });
+        }
+    }
+}
+
+fn build_stat_cell(title: &str, initial: &str, value_classes: &[&str]) -> (gtk4::Box, gtk4::Label) {
+    let vbox = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(4)
+        .build();
+    let title_lbl = gtk4::Label::builder()
+        .label(title)
+        .xalign(0.0)
+        .css_classes(["caption", "dim-label"])
+        .build();
+    let mut classes = vec!["telemetry-value"];
+    classes.extend_from_slice(value_classes);
+    let val_lbl = gtk4::Label::builder()
+        .label(initial)
+        .xalign(0.0)
+        .wrap(true)
+        .css_classes(classes)
+        .build();
+    vbox.append(&title_lbl);
+    vbox.append(&val_lbl);
+    (vbox, val_lbl)
+}
+
+fn set_errors_badge(badge: &gtk4::Label, errors: u64) {
+    for cls in ["badge-clear", "badge-active", "metric-healthy"] {
+        badge.remove_css_class(cls);
+    }
+    if errors == 0 {
+        badge.set_text("0 Errors");
+        badge.add_css_class("badge-clear");
+        badge.add_css_class("metric-healthy");
+    } else {
+        badge.set_text(&format!("{errors} Errors"));
+        badge.add_css_class("badge-active");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use linvolt_core::telemetry::{LimitReasonFlag, LimitReasons};
+
+    fn make_telemetry(
+        power: Option<f64>,
+        temp: Option<f64>,
+        limits: Option<LimitReasons>,
+    ) -> TelemetrySnapshot {
+        TelemetrySnapshot {
+            package_power_w: power,
+            package_temp_c: temp,
+            core_temps_c: Vec::new(),
+            core_freqs_mhz: vec![4200],
+            limit_reasons: limits,
+        }
+    }
+
+    #[test]
+    fn tracker_ignores_samples_when_idle_and_records_peaks_when_running() {
+        let mut tracker = BenchRunTracker::new();
+        tracker.record_sample(&make_telemetry(Some(120.0), Some(95.0), None));
+        assert_eq!(tracker.peak_power_w, None);
+        assert_eq!(tracker.peak_temp_c, None);
+
+        tracker.running = true;
+        tracker.record_sample(&make_telemetry(
+            Some(65.4),
+            Some(74.0),
+            Some(LimitReasons {
+                pl1: LimitReasonFlag {
+                    active: true,
+                    latched: true,
+                },
+                ..LimitReasons::default()
+            }),
+        ));
+        tracker.record_sample(&make_telemetry(
+            Some(88.2),
+            Some(81.5),
+            Some(LimitReasons {
+                pl1: LimitReasonFlag {
+                    active: false,
+                    latched: true,
+                },
+                thermal: LimitReasonFlag {
+                    active: true,
+                    latched: false,
+                },
+                ..LimitReasons::default()
+            }),
+        ));
+        tracker.record_sample(&make_telemetry(Some(54.0), Some(70.0), None));
+
+        assert_eq!(tracker.peak_power_w, Some(88.2));
+        assert_eq!(tracker.peak_temp_c, Some(81.5));
+        assert_eq!(tracker.observed_limits, vec!["PL1", "THERMAL"]);
+    }
+
+    #[test]
+    fn format_run_delta_handles_first_run_faster_and_slower_runs() {
+        assert_eq!(format_run_delta(4.25, None), "-- (first run)");
+        assert_eq!(format_run_delta(f64::NAN, Some(4.0)), "--");
+
+        let faster = format_run_delta(4.50, Some(5.00));
+        assert!(faster.contains("-0.50 s"), "unexpected: {faster}");
+        assert!(faster.contains("-10.0%"), "unexpected: {faster}");
+
+        let slower = format_run_delta(5.50, Some(5.00));
+        assert!(slower.contains("+0.50 s"), "unexpected: {slower}");
+        assert!(slower.contains("+10.0%"), "unexpected: {slower}");
+    }
+
+    #[test]
+    fn finish_run_updates_last_elapsed_only_when_not_cancelled() {
+        let mut tracker = BenchRunTracker::new();
+        tracker.begin_run();
+        assert_eq!(tracker.finish_run(5.00, false), "-- (first run)");
+        assert!(!tracker.running);
+        assert_eq!(tracker.last_elapsed_secs, Some(5.00));
+
+        tracker.begin_run();
+        let cancelled_msg = tracker.finish_run(1.20, true);
+        assert!(cancelled_msg.contains("Cancelled"));
+        assert_eq!(tracker.last_elapsed_secs, Some(5.00));
+
+        tracker.begin_run();
+        let delta = tracker.finish_run(4.50, false);
+        assert!(delta.contains("-0.50 s"), "unexpected: {delta}");
+        assert_eq!(tracker.last_elapsed_secs, Some(4.50));
+    }
+}
