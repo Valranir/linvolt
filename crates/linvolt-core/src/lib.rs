@@ -3,6 +3,8 @@
 pub mod backend;
 pub mod error;
 pub mod fivr;
+pub mod hwp;
+pub mod thermal;
 pub mod tpl;
 
 /// Returns the crate version string.
