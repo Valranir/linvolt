@@ -64,8 +64,8 @@ impl Authorizer for MockAuthorizer {
         if self.allow {
             Ok(())
         } else {
-            Err(LinvoltError::HardwareLocked(format!(
-                "authorization denied for action '{action_id}'"
+            Err(LinvoltError::AuthorizationDenied(format!(
+                "Polkit authorization denied for action '{action_id}'"
             )))
         }
     }
@@ -81,6 +81,16 @@ impl PolkitAuthorizer {
     /// Creates a [`PolkitAuthorizer`] backed by the given D-Bus connection (system bus in production).
     pub fn new(conn: zbus::Connection) -> Self {
         Self { conn }
+    }
+}
+
+pub(crate) fn format_polkit_denial(action_id: &str, is_challenge: bool) -> String {
+    if is_challenge {
+        format!(
+            "Polkit authorization was not completed for '{action_id}'. Make sure a Polkit authentication agent (such as soteria or polkit-gnome) is running in your desktop session."
+        )
+    } else {
+        format!("Polkit authorization denied for action '{action_id}'")
     }
 }
 
@@ -125,12 +135,12 @@ impl Authorizer for PolkitAuthorizer {
             )
             .await
             .map_err(|e| {
-                LinvoltError::HardwareLocked(format!(
+                LinvoltError::AuthorizationDenied(format!(
                     "Polkit CheckAuthorization failed for '{action_id}': {e}"
                 ))
             })?;
 
-        let (is_authorized, _is_challenge, _details): (bool, bool, HashMap<String, String>) =
+        let (is_authorized, is_challenge, _details): (bool, bool, HashMap<String, String>) =
             reply.body().deserialize().map_err(|e| {
                 LinvoltError::Parse(format!(
                     "failed to decode Polkit CheckAuthorization reply: {e}"
@@ -140,8 +150,9 @@ impl Authorizer for PolkitAuthorizer {
         if is_authorized {
             Ok(())
         } else {
-            Err(LinvoltError::HardwareLocked(format!(
-                "Polkit authorization denied for action '{action_id}'"
+            Err(LinvoltError::AuthorizationDenied(format_polkit_denial(
+                action_id,
+                is_challenge,
             )))
         }
     }
@@ -170,11 +181,25 @@ mod tests {
             .authorize(Some(":1.99"), ACTION_CONFIGURE)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains(ACTION_CONFIGURE));
+        assert!(matches!(err, LinvoltError::AuthorizationDenied(_)));
+        let err_msg = err.to_string();
+        assert!(err_msg.contains(ACTION_CONFIGURE));
+        assert!(!err_msg.contains("hardware is locked"));
         assert_eq!(
             deny.calls(),
             vec![(Some(":1.99".to_string()), ACTION_CONFIGURE.to_string())]
         );
+    }
+
+    #[test]
+    fn format_polkit_denial_distinguishes_missing_agent_challenge() {
+        let challenge_msg = format_polkit_denial(ACTION_APPLY, true);
+        assert!(challenge_msg.contains(ACTION_APPLY));
+        assert!(challenge_msg.contains("Polkit authentication agent"));
+
+        let denied_msg = format_polkit_denial(ACTION_APPLY, false);
+        assert!(denied_msg.contains(ACTION_APPLY));
+        assert!(!denied_msg.contains("authentication agent"));
     }
 
     #[tokio::test]

@@ -15,6 +15,10 @@ pub enum LinvoltError {
     #[error("hardware is locked: {0}")]
     HardwareLocked(String),
 
+    /// A caller failed privilege/Polkit authorization for a protected action.
+    #[error("authorization denied: {0}")]
+    AuthorizationDenied(String),
+
     /// A write was attempted while the backend is in [`AccessMode::ReadOnly`](crate::backend::AccessMode::ReadOnly).
     #[error("operation rejected: backend is in read-only mode")]
     ReadOnlyMode,
