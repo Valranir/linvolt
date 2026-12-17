@@ -182,19 +182,55 @@ pub fn apply_tpl(backend: &dyn HardwareBackend, cfg: &TplConfig) -> Result<(), L
     let _ = backend.write_msr(0, MSR_PKG_POWER_LIMIT, next, "TPL MSR 0x610 update")?;
 
     if cfg.sync_mmio {
-        for (limit_opt, path) in [(&cfg.pl1, MMIO_PL1_PATH), (&cfg.pl2, MMIO_PL2_PATH)] {
-            if let Some(limit) = limit_opt {
-                let uw = (limit.watts * 1_000_000.0).round() as u64;
-                match backend.write_sysfs(path, &uw.to_string()) {
-                    Ok(_) => {}
-                    Err(LinvoltError::Io { source, .. })
-                        if source.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err),
-                }
+        apply_mmio_limits(
+            backend,
+            cfg.pl1.as_ref().map(|l| l.watts),
+            cfg.pl2.as_ref().map(|l| l.watts),
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Returns `true` when MMIO power limits are present and agree with their MSR counterparts within `1.0 W`.
+pub fn mmio_matches_msr(state: &TplState) -> bool {
+    if state.mmio_pl1_w.is_none() && state.mmio_pl2_w.is_none() {
+        return false;
+    }
+    let pl1_ok = state
+        .mmio_pl1_w
+        .is_none_or(|m| m.is_finite() && (m - state.pl1.watts).abs() <= 1.0);
+    let pl2_ok = state
+        .mmio_pl2_w
+        .is_none_or(|m| m.is_finite() && (m - state.pl2.watts).abs() <= 1.0);
+    pl1_ok && pl2_ok
+}
+
+/// Validates and writes raw watt limits directly to `intel-rapl-mmio` sysfs without touching `MSR 0x610`.
+pub fn apply_mmio_limits(
+    backend: &dyn HardwareBackend,
+    mmio_pl1_w: Option<f64>,
+    mmio_pl2_w: Option<f64>,
+) -> Result<(), LinvoltError> {
+    for (watts_opt, label, path) in [
+        (mmio_pl1_w, "MMIO PL1", MMIO_PL1_PATH),
+        (mmio_pl2_w, "MMIO PL2", MMIO_PL2_PATH),
+    ] {
+        if let Some(watts) = watts_opt {
+            if !watts.is_finite() || !(MIN_POWER_WATTS..=MAX_POWER_WATTS).contains(&watts) {
+                return Err(LinvoltError::SafetyViolation(format!(
+                    "{label} power {watts} W outside allowed range [{MIN_POWER_WATTS}, {MAX_POWER_WATTS}] W"
+                )));
+            }
+            let uw = (watts * 1_000_000.0).round() as u64;
+            match backend.write_sysfs(path, &uw.to_string()) {
+                Ok(_) => {}
+                Err(LinvoltError::Io { source, .. })
+                    if source.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
             }
         }
     }
-
     Ok(())
 }
 
@@ -557,5 +593,51 @@ mod tests {
         assert!((state.pl2.watts - 115.0).abs() < 0.2);
         assert_eq!(state.mmio_pl1_w, None);
         assert_eq!(state.mmio_pl2_w, None);
+    }
+
+    #[test]
+    fn mmio_matches_msr_and_apply_mmio_limits_behave_safely() {
+        let make_state = |pl1_w, pl2_w, mmio_pl1_w, mmio_pl2_w| TplState {
+            pl1: PowerLimit {
+                watts: pl1_w,
+                tau_secs: 28.0,
+                enabled: true,
+                clamped: true,
+            },
+            pl2: PowerLimit {
+                watts: pl2_w,
+                tau_secs: 0.00244,
+                enabled: true,
+                clamped: false,
+            },
+            locked: false,
+            mmio_pl1_w,
+            mmio_pl2_w,
+        };
+
+        assert!(!mmio_matches_msr(&make_state(95.0, 162.0, None, None)));
+        assert!(!mmio_matches_msr(&make_state(
+            95.0,
+            162.0,
+            Some(55.0),
+            Some(162.0)
+        )));
+        assert!(mmio_matches_msr(&make_state(
+            55.0,
+            162.0,
+            Some(55.0),
+            Some(162.0)
+        )));
+
+        let backend = MockBackend::new_i5_13450hx(AccessMode::ReadWrite);
+        assert!(matches!(
+            apply_mmio_limits(&backend, Some(999.0), None),
+            Err(LinvoltError::SafetyViolation(_))
+        ));
+        apply_mmio_limits(&backend, Some(50.0), Some(60.0)).unwrap();
+        let after = read_tpl(&backend).unwrap();
+        assert!((after.mmio_pl1_w.unwrap() - 50.0).abs() < 0.01);
+        assert!((after.mmio_pl2_w.unwrap() - 60.0).abs() < 0.01);
+        assert!((after.pl1.watts - 55.0).abs() < 0.25);
     }
 }

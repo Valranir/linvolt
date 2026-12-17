@@ -12,8 +12,8 @@ use crate::thermal::{
     apply_thermal, read_thermal, ThermalConfig, ThermalState, MAX_PROCHOT_OFFSET_C,
 };
 use crate::tpl::{
-    apply_msr_610_rmw, apply_tpl, read_tpl, PowerLimit, RaplUnits, TplConfig, TplState,
-    MAX_POWER_WATTS, MIN_POWER_WATTS, MSR_PKG_POWER_LIMIT, MSR_RAPL_POWER_UNIT,
+    apply_mmio_limits, apply_msr_610_rmw, apply_tpl, read_tpl, PowerLimit, RaplUnits, TplConfig,
+    TplState, MAX_POWER_WATTS, MIN_POWER_WATTS, MSR_PKG_POWER_LIMIT, MSR_RAPL_POWER_UNIT,
 };
 
 /// Current configuration schema version.
@@ -73,6 +73,10 @@ pub struct ResolvedProfile {
     pub tpl_is_baseline: bool,
     #[serde(default)]
     pub thermal_is_baseline: bool,
+    #[serde(default)]
+    pub baseline_mmio_pl1_w: Option<f64>,
+    #[serde(default)]
+    pub baseline_mmio_pl2_w: Option<f64>,
 }
 
 /// Outcome of applying a [`ResolvedProfile`] to a [`HardwareBackend`].
@@ -183,7 +187,7 @@ impl Config {
                 tpl: None,
                 thermal: Some(ThermalConfig {
                     bd_prochot_enabled: Some(true),
-                    prochot_offset_c: Some(0),
+                    prochot_offset_c: None,
                     turbo_disabled: Some(false),
                 }),
                 hwp: Some(HwpConfig {
@@ -220,7 +224,7 @@ impl Config {
                 }),
                 thermal: Some(ThermalConfig {
                     bd_prochot_enabled: Some(true),
-                    prochot_offset_c: Some(0),
+                    prochot_offset_c: None,
                     turbo_disabled: Some(false),
                 }),
                 hwp: Some(HwpConfig {
@@ -254,7 +258,7 @@ impl Config {
                 }),
                 thermal: Some(ThermalConfig {
                     bd_prochot_enabled: Some(true),
-                    prochot_offset_c: Some(0),
+                    prochot_offset_c: None,
                     turbo_disabled: Some(false),
                 }),
                 hwp: Some(HwpConfig {
@@ -351,19 +355,29 @@ fn baseline_freq(baseline: &HardwareBaseline, target: CoreDomain) -> Option<Freq
 impl Profile {
     /// Resolves omitted profile fields against `baseline`.
     pub fn resolve_with_baseline(&self, baseline: &HardwareBaseline) -> ResolvedProfile {
-        let tpl = match &self.tpl {
-            Some(cfg) => TplConfig {
-                pl1: cfg.pl1.clone().or_else(|| Some(baseline.tpl.pl1.clone())),
-                pl2: cfg.pl2.clone().or_else(|| Some(baseline.tpl.pl2.clone())),
-                sync_mmio: cfg.sync_mmio,
-                allow_lock: cfg.allow_lock,
-            },
-            None => TplConfig {
-                pl1: Some(baseline.tpl.pl1.clone()),
-                pl2: Some(baseline.tpl.pl2.clone()),
-                sync_mmio: baseline.tpl.mmio_pl1_w.is_some() || baseline.tpl.mmio_pl2_w.is_some(),
-                allow_lock: false,
-            },
+        let (tpl, baseline_mmio_pl1_w, baseline_mmio_pl2_w) = match &self.tpl {
+            Some(cfg) => (
+                TplConfig {
+                    pl1: cfg.pl1.clone().or_else(|| Some(baseline.tpl.pl1.clone())),
+                    pl2: cfg.pl2.clone().or_else(|| Some(baseline.tpl.pl2.clone())),
+                    sync_mmio: cfg.sync_mmio,
+                    allow_lock: cfg.allow_lock,
+                },
+                None,
+                None,
+            ),
+            None => (
+                TplConfig {
+                    pl1: Some(baseline.tpl.pl1.clone()),
+                    pl2: Some(baseline.tpl.pl2.clone()),
+                    // Never blindly mirror MSR limits into MMIO when restoring baseline;
+                    // OEM EC/MMIO limits (e.g., 55 W vs 95 W MSR) are restored separately.
+                    sync_mmio: false,
+                    allow_lock: false,
+                },
+                baseline.tpl.mmio_pl1_w,
+                baseline.tpl.mmio_pl2_w,
+            ),
         };
 
         let thermal = match &self.thermal {
@@ -434,6 +448,8 @@ impl Profile {
             hwp,
             tpl_is_baseline: self.tpl.is_none(),
             thermal_is_baseline: self.thermal.is_none(),
+            baseline_mmio_pl1_w,
+            baseline_mmio_pl2_w,
         }
     }
 }
@@ -494,6 +510,32 @@ fn plan_tpl_apply(
         sync_mmio: resolved.tpl.sync_mmio,
         allow_lock,
     }))
+}
+
+fn plan_baseline_mmio_restore(
+    backend: &dyn HardwareBackend,
+    resolved: &ResolvedProfile,
+) -> Result<(Option<f64>, Option<f64>), LinvoltError> {
+    if !resolved.tpl_is_baseline {
+        return Ok((None, None));
+    }
+
+    let current = read_tpl(backend)?;
+    let pick_restore = |curr: Option<f64>, target: Option<f64>| -> Option<f64> {
+        let tgt = target?;
+        if !tgt.is_finite() || !(MIN_POWER_WATTS..=MAX_POWER_WATTS).contains(&tgt) {
+            return None;
+        }
+        match curr {
+            Some(c) if (c - tgt).abs() > 0.25 => Some(tgt),
+            _ => None,
+        }
+    };
+
+    Ok((
+        pick_restore(current.mmio_pl1_w, resolved.baseline_mmio_pl1_w),
+        pick_restore(current.mmio_pl2_w, resolved.baseline_mmio_pl2_w),
+    ))
 }
 
 fn should_apply_thermal(
@@ -558,6 +600,7 @@ pub fn apply_resolved_profile(
     allow_lock: bool,
 ) -> Result<ApplyReport, LinvoltError> {
     let tpl_cfg = plan_tpl_apply(backend, resolved, allow_lock)?;
+    let (restore_mmio_pl1, restore_mmio_pl2) = plan_baseline_mmio_restore(backend, resolved)?;
     let apply_thermal_needed = should_apply_thermal(backend, resolved)?;
 
     prevalidate_resolved_profile(backend, resolved, tpl_cfg.as_ref(), apply_thermal_needed)?;
@@ -569,6 +612,9 @@ pub fn apply_resolved_profile(
 
     if let Some(cfg) = &tpl_cfg {
         apply_tpl(backend, cfg)?;
+    }
+    if restore_mmio_pl1.is_some() || restore_mmio_pl2.is_some() {
+        apply_mmio_limits(backend, restore_mmio_pl1, restore_mmio_pl2)?;
     }
     if apply_thermal_needed {
         apply_thermal(backend, &resolved.thermal)?;
@@ -978,5 +1024,96 @@ clamped = true
             bad_freq.validate(),
             Err(LinvoltError::SafetyViolation(_))
         ));
+    }
+
+    #[test]
+    fn default_restore_preserves_factory_mmio_and_builtin_profiles_preserve_prochot_offset() {
+        let rw = MockBackend::new_i5_13450hx(AccessMode::ReadWrite);
+        // Simulate OEM laptop firmware state where MSR PL1 = 95 W, MMIO PL1 = 55 W,
+        // and factory PROCHOT offset = 3 C (effective TjMax 97 C).
+        apply_tpl(
+            &rw,
+            &TplConfig {
+                pl1: Some(PowerLimit {
+                    watts: 95.0,
+                    tau_secs: 56.0,
+                    enabled: true,
+                    clamped: true,
+                }),
+                pl2: None,
+                sync_mmio: false,
+                allow_lock: false,
+            },
+        )
+        .unwrap();
+        apply_thermal(
+            &rw,
+            &ThermalConfig {
+                bd_prochot_enabled: Some(true),
+                prochot_offset_c: Some(3),
+                turbo_disabled: Some(false),
+            },
+        )
+        .unwrap();
+
+        let baseline = HardwareBaseline::capture(&rw).unwrap();
+        assert!((baseline.tpl.pl1.watts - 95.0).abs() < 0.25);
+        assert_eq!(baseline.tpl.mmio_pl1_w, Some(55.0));
+        assert_eq!(baseline.thermal.prochot_offset_c, 3);
+
+        // Apply custom TPL with sync_mmio=true lowering both MSR and MMIO PL1 to 50 W.
+        let custom = Profile {
+            fivr: BTreeMap::from([(VoltagePlane::Core, -50.0)]),
+            tpl: Some(TplConfig {
+                pl1: Some(PowerLimit {
+                    watts: 50.0,
+                    tau_secs: 56.0,
+                    enabled: true,
+                    clamped: true,
+                }),
+                pl2: Some(PowerLimit {
+                    watts: 60.0,
+                    tau_secs: 0.00244,
+                    enabled: true,
+                    clamped: false,
+                }),
+                sync_mmio: true,
+                allow_lock: false,
+            }),
+            thermal: None,
+            hwp: None,
+        };
+        let custom_resolved = custom.resolve_with_baseline(&baseline);
+        apply_resolved_profile(&rw, &custom_resolved, false).unwrap();
+
+        let after_custom = read_tpl(&rw).unwrap();
+        assert!((after_custom.pl1.watts - 50.0).abs() < 0.25);
+        assert!((after_custom.mmio_pl1_w.unwrap() - 50.0).abs() < 0.01);
+
+        // Switching back to Default must restore MSR PL1 to 95 W and MMIO PL1 to 55 W (NEVER 95 W),
+        // and keep the factory PROCHOT offset (3 C).
+        let cfg = Config::default_builtin();
+        let default_resolved = cfg.profiles["Default"].resolve_with_baseline(&baseline);
+        assert!(!default_resolved.tpl.sync_mmio);
+        apply_resolved_profile(&rw, &default_resolved, false).unwrap();
+
+        let after_default = read_tpl(&rw).unwrap();
+        assert!((after_default.pl1.watts - 95.0).abs() < 0.25);
+        assert!(
+            (after_default.mmio_pl1_w.unwrap() - 55.0).abs() < 0.01,
+            "expected factory MMIO PL1 55.0 W, got {:?}",
+            after_default.mmio_pl1_w
+        );
+        assert_eq!(read_thermal(&rw).unwrap().prochot_offset_c, 3);
+
+        // Built-in Balanced, Performance, and Battery must preserve factory PROCHOT offset (3 C).
+        for name in ["Balanced", "Performance", "Battery"] {
+            let resolved = cfg.profiles[name].resolve_with_baseline(&baseline);
+            assert_eq!(
+                resolved.thermal.prochot_offset_c,
+                Some(3),
+                "{name} must preserve factory PROCHOT offset"
+            );
+        }
     }
 }

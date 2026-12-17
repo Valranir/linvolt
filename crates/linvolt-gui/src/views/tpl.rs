@@ -92,13 +92,13 @@ pub fn ensure_tpl_mut<'a>(
         Some(hw) => TplConfig {
             pl1: Some(clamp_power_limit_from_hw(&hw.pl1)),
             pl2: Some(clamp_power_limit_from_hw(&hw.pl2)),
-            sync_mmio: hw.mmio_pl1_w.is_some() || hw.mmio_pl2_w.is_some(),
+            sync_mmio: linvolt_core::tpl::mmio_matches_msr(hw),
             allow_lock: false,
         },
         None => TplConfig {
             pl1: Some(default_pl1()),
             pl2: Some(default_pl2()),
-            sync_mmio: true,
+            sync_mmio: false,
             allow_lock: false,
         },
     });
@@ -126,9 +126,7 @@ fn resolve_display_tpl(profile: &Profile, fallback: Option<&TplState>) -> TplCon
     let base_pl2 = fallback
         .map(|hw| clamp_power_limit_from_hw(&hw.pl2))
         .unwrap_or_else(default_pl2);
-    let base_sync = fallback
-        .map(|hw| hw.mmio_pl1_w.is_some() || hw.mmio_pl2_w.is_some())
-        .unwrap_or(true);
+    let base_sync = fallback.is_some_and(linvolt_core::tpl::mmio_matches_msr);
 
     match &profile.tpl {
         Some(cfg) => TplConfig {
@@ -765,6 +763,19 @@ mod tests {
         assert_eq!(tpl.pl2.as_ref().unwrap().watts, 115.0);
         assert!(tpl.sync_mmio);
         assert!(!tpl.allow_lock);
+
+        let mut mismatched_profile = Profile::default();
+        let hw_mismatch = TplState {
+            pl1: PowerLimit {
+                watts: 95.0,
+                tau_secs: 56.0,
+                enabled: true,
+                clamped: true,
+            },
+            ..hw
+        };
+        let tpl_mismatch = ensure_tpl_mut(&mut mismatched_profile, Some(&hw_mismatch));
+        assert!(!tpl_mismatch.sync_mmio);
     }
 
     #[test]

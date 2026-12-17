@@ -640,7 +640,7 @@ fn hydrate_active_profile_from_status(status: &DaemonStatusView, profiles: &[Str
         hydrated.tpl = Some(TplConfig {
             pl1: Some(clamp_power_limit(&tpl.pl1)),
             pl2: Some(clamp_power_limit(&tpl.pl2)),
-            sync_mmio: tpl.mmio_pl1_w.is_some() || tpl.mmio_pl2_w.is_some(),
+            sync_mmio: linvolt_core::tpl::mmio_matches_msr(tpl),
             allow_lock: false,
         });
     }
@@ -1150,8 +1150,23 @@ mod tests {
         let tpl = custom.tpl.as_ref().unwrap();
         assert_eq!(tpl.pl1.as_ref().unwrap().watts, 95.0);
         assert_eq!(tpl.pl2.as_ref().unwrap().watts, MAX_POWER_WATTS);
-        assert!(tpl.sync_mmio);
+        // MSR PL1 (95 W) != MMIO PL1 (55 W), so sync_mmio must hydrate as false
+        // to avoid overwriting the OEM 55 W MMIO limit on unrelated edits.
+        assert!(!tpl.sync_mmio);
         assert!(!tpl.allow_lock);
+
+        // When MSR and MMIO match (both 55 W), sync_mmio hydrates as true.
+        let cfg_matched = hydrate_active_profile_from_status(
+            &make_status("CustomGaming", -85.0, 55.0),
+            &profiles,
+        );
+        assert!(
+            cfg_matched.profiles["CustomGaming"]
+                .tpl
+                .as_ref()
+                .unwrap()
+                .sync_mmio
+        );
 
         let thermal = custom.thermal.as_ref().unwrap();
         assert_eq!(thermal.bd_prochot_enabled, Some(false));

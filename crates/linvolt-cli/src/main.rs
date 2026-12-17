@@ -803,9 +803,7 @@ fn build_profile_from_set_args(
                 enabled: true,
                 clamped: false,
             });
-        let base_sync_mmio = current_tpl
-            .map(|t| t.mmio_pl1_w.is_some() || t.mmio_pl2_w.is_some())
-            .unwrap_or(false);
+        let base_sync_mmio = current_tpl.is_some_and(linvolt_core::tpl::mmio_matches_msr);
 
         Some(TplConfig {
             pl1: Some(PowerLimit {

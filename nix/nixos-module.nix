@@ -30,7 +30,6 @@ let
       };
       thermal = {
         bd_prochot_enabled = true;
-        prochot_offset_c = 0;
         turbo_disabled = false;
       };
       hwp = {
@@ -64,7 +63,6 @@ let
       };
       thermal = {
         bd_prochot_enabled = true;
-        prochot_offset_c = 0;
         turbo_disabled = false;
       };
       hwp = {
@@ -98,7 +96,6 @@ let
       };
       thermal = {
         bd_prochot_enabled = true;
-        prochot_offset_c = 0;
         turbo_disabled = false;
       };
       hwp = {
