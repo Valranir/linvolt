@@ -108,35 +108,41 @@ Have an Intel system to test? Start with safe read-only diagnostics (`sudo linvo
 
 ## Building & Installing
 
-### 1. Linux Distributions
+### 1. Arch Linux & CachyOS (Recommended Source Build)
 
-#### Install Build Dependencies
+`linvolt` runs natively on **Arch Linux**, **CachyOS**, **EndeavourOS**, and other Arch derivatives (`systemd`, `dbus`, `upower`, `polkit`, GTK >= 4.14, libadwaita >= 1.5, and the `msr` kernel module are all available out of the box).
 
-- **Ubuntu 24.04+ / Debian:**
-  ```bash
-  sudo apt update
-  sudo apt install -y build-essential pkg-config libgtk-4-dev libadwaita-1-dev
-  ```
-  *(Ensure Rust `rustc`/`cargo` toolchain is installed via `rustup` or distribution packages.)*
-
-- **Fedora:**
-  ```bash
-  sudo dnf install -y gcc pkgconf-pkg-config gtk4-devel libadwaita-devel rust cargo
-  ```
-
-- **Arch Linux:**
-  ```bash
-  sudo pacman -S --needed base-devel pkgconf gtk4 libadwaita rust
-  ```
-
-#### Build & Install
+#### Install Dependencies & Runtime Services
 
 ```bash
-cargo build --release --workspace
+sudo pacman -S --needed base-devel pkgconf git gtk4 libadwaita rust upower polkit
+```
+
+*(Note: If you use `rustup` instead of Arch's `rust` package, make sure `rustup default stable` is set.)*
+
+#### Build as Normal User & Install System-Wide
+
+```bash
+git clone https://github.com/Valranir/linvolt.git
+cd linvolt
+make build
 sudo make install
 ```
 
-This installs the `linvoltd`, `linvolt-cli`, and `linvolt-gui` binaries, registers the systemd service, D-Bus system bus policy, Polkit actions, desktop entry, and icon, loads the `msr` kernel module, and enables `linvoltd`.
+> **Note:** Always run `make build` as your normal user and only `sudo make install` as root so `cargo`/`rustc` runs with your normal toolchain and `target/` stays user-owned.
+
+`sudo make install` installs `linvoltd`, `linvolt-cli`, and `linvolt-gui` under `/usr/bin`, installs the systemd unit, D-Bus policy, Polkit actions, desktop entry, and icon, loads the `msr` module persistently (`/etc/modules-load.d/linvolt-msr.conf`), reloads D-Bus, and enables `linvoltd`.
+
+#### Verify the Installation
+
+```bash
+systemctl status linvoltd
+linvolt-cli status
+linvolt-gui
+```
+
+- **KDE Plasma / GNOME:** Ships a built-in Polkit dialog; GUI `Apply` / `Save` prompts for your password automatically.
+- **Hyprland / Niri / Sway:** Minimal Wayland compositors require a Polkit authentication agent in your session (see [Polkit Authentication Agent](#polkit-authentication-agent-wayland--minimal-wms) below).
 
 To uninstall cleanly:
 
@@ -144,31 +150,82 @@ To uninstall cleanly:
 sudo make uninstall
 ```
 
-*(Distro packagers can pass `DESTDIR=/path/to/pkgroot PREFIX=/usr` to `make install`.)*
+---
 
-#### Polkit Authentication Agent (Wayland / Minimal WMs)
+### 2. Quick Install from GitHub Releases (x86_64)
 
-Because `linvolt-gui` runs unprivileged and authorizes changes through Polkit, minimal compositors and window managers that do not ship a built-in authentication dialog (such as **Niri**, **Hyprland**, or **Sway**) must have a Polkit authentication agent running in the session:
-- **NixOS:** Add `security.soteria.enable = true;` (or another GTK/Qt Polkit agent) alongside `security.polkit.enable = true;`.
-- **Other Distros:** Ensure an agent such as `soteria`, `polkit-gnome`, or `lxqt-policykit` is started with your session.
+Pre-built release archives (`linvolt-<tag>-x86_64-linux.tar.gz` + `SHA256SUMS`) are published on the [GitHub Releases](https://github.com/Valranir/linvolt/releases) page:
+
+```bash
+# 1. Download both the tarball and SHA256SUMS, then verify integrity
+sha256sum -c SHA256SUMS --ignore-missing
+
+# 2. Extract and install system-wide (no Rust compiler needed)
+tar -xzf linvolt-*-x86_64-linux.tar.gz
+cd linvolt-*-x86_64-linux
+sudo make install
+```
+
+*(Release binaries are built on Ubuntu 24.04 x86_64 against GTK >= 4.14 and libadwaita >= 1.5, and run on modern Arch, CachyOS, Fedora, and Ubuntu 24.04+ systems. If your distribution ships older shared libraries, build from source instead.)*
 
 ---
 
-### 2. Isolated `devenv` & NixOS
+### 3. Fedora, Ubuntu 24.04+ & Debian 13+
 
-#### Development & Preview with `devenv`
+- **Fedora Workstation:**
+  ```bash
+  sudo dnf install -y gcc pkgconf-pkg-config gtk4-devel libadwaita-devel rust cargo upower polkit
+  ```
+- **Ubuntu 24.04+ / Debian 13+ (Trixie):**
+  ```bash
+  sudo apt update
+  sudo apt install -y build-essential pkg-config libgtk-4-dev libadwaita-1-dev upower policykit-1
+  ```
+  *(Ensure Rust `rustc`/`cargo` is installed via [rustup.rs](https://rustup.rs). Note: Ubuntu 22.04 and Debian 12 ship GTK < 4.14, which is too old for `linvolt-gui`; `linvoltd` and `linvolt-cli` can still be built individually with `cargo build --release -p linvoltd -p linvolt-cli`.)*
 
-All toolchains and GTK4/Libadwaita dependencies are declared in [`devenv.nix`](devenv.nix):
+Then build and install as normal user + `sudo`:
 
 ```bash
-# Build all 4 crates inside the isolated environment
-devenv shell -- cargo build --release --workspace
-
-# Preview the GUI without root or real hardware access
-devenv shell -- cargo run -p linvolt-gui -- --mock
+make build
+sudo make install
 ```
 
-#### NixOS Flake & Module (`flake.nix` / `nix/nixos-module.nix`)
+*(Distro packagers can pass `DESTDIR=/path/to/pkgroot PREFIX=/usr` to `make install`.)*
+
+---
+
+### 4. Bazzite & Immutable Distros (Fedora Atomic / Silverblue)
+
+On immutable distributions such as **Bazzite** or **Fedora Silverblue/Kinoite**, `/usr` is mounted read-only (`ostree`), so standard `sudo make install` into `/usr` does not apply directly yet.
+
+- Native RPM / COPR (`rpm-ostree`) packaging is planned after multi-generation hardware verification.
+- In the meantime, you can safely run **read-only diagnostics** directly from an extracted [GitHub Release](https://github.com/Valranir/linvolt/releases) tarball without modifying the system:
+  ```bash
+  sudo ./bin/linvolt-cli --direct --read-only status
+  ```
+
+---
+
+### 5. Important Notes (Secure Boot & Polkit Agents)
+
+#### Secure Boot & Kernel Lockdown
+
+When **UEFI Secure Boot** is enabled (common on dual-boot Windows/Linux gaming setups), the Linux kernel activates **Kernel Lockdown** (`integrity` mode), which blocks writes to `/dev/cpu/*/msr` even as `root`.
+- `linvolt` detects this safely (`MSR access unavailable: kernel lockdown`) without crashing.
+- Sysfs-based telemetry, HWP EPP/frequency bounds, and `intel-rapl-mmio` power limits still work where exposed, while **FIVR undervolting (`MSR 0x150`) and MSR TPL control require disabling Secure Boot in UEFI**.
+
+#### Polkit Authentication Agent (Wayland / Minimal WMs)
+
+Because `linvolt-gui` runs unprivileged and authorizes changes through Polkit, minimal compositors and window managers without a built-in authentication dialog (such as **Hyprland**, **Niri**, or **Sway**) must have a Polkit authentication agent running in the session:
+- **Arch / CachyOS / Fedora / Ubuntu:** Install and autostart `soteria`, `polkit-gnome`, or `lxqt-policykit` with your WM session.
+- **NixOS:** Add `security.soteria.enable = true;` alongside `security.polkit.enable = true;`.
+
+---
+
+### 6. NixOS & Isolated `devenv`
+
+<details>
+<summary>NixOS Flake Module (`flake.nix` / `nix/nixos-module.nix`) and `devenv` Preview</summary>
 
 Add `linvolt` to your NixOS system flake inputs and enable `services.linvolt`:
 
@@ -202,7 +259,14 @@ Add `linvolt` to your NixOS system flake inputs and enable `services.linvolt`:
 }
 ```
 
-If you prefer not to use flakes, you can import [`nix/nixos-module.nix`](nix/nixos-module.nix) directly and set `services.linvolt.package`. The module automatically loads the `msr` kernel module, enables Polkit and UPower, installs the D-Bus policy and desktop files, and configures the hardened `linvoltd` systemd service.
+If you prefer not to use flakes, import [`nix/nixos-module.nix`](nix/nixos-module.nix) directly and set `services.linvolt.package`. For isolated local development and hardware-free `--mock` GUI preview, [`devenv.nix`](devenv.nix) provides the full Rust + GTK4/Libadwaita environment:
+
+```bash
+devenv shell -- cargo build --release --workspace
+devenv shell -- cargo run -p linvolt-gui -- --mock
+```
+
+</details>
 
 ---
 
