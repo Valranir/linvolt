@@ -1,0 +1,73 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-publish:
+    name: Build & Publish Linux x86_64 Release
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install GTK4 & Libadwaita development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libgtk-4-dev \
+            libadwaita-1-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run verification gate before packaging
+        env:
+          DISPLAY: ""
+          WAYLAND_DISPLAY: ""
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build release workspace
+        run: cargo build --release --workspace
+
+      - name: Package release tarball and SHA256SUMS
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PKG_DIR="linvolt-${TAG}-x86_64-linux"
+          mkdir -p "${PKG_DIR}/bin" "${PKG_DIR}/data"
+          install -m755 target/release/linvoltd "${PKG_DIR}/bin/linvoltd"
+          install -m755 target/release/linvolt-cli "${PKG_DIR}/bin/linvolt-cli"
+          install -m755 target/release/linvolt-gui "${PKG_DIR}/bin/linvolt-gui"
+          cp -r data/. "${PKG_DIR}/data/"
+          cp README.md LICENSE Makefile "${PKG_DIR}/"
+          mkdir -p dist
+          tar -czf "dist/${PKG_DIR}.tar.gz" "${PKG_DIR}"
+          (cd dist && sha256sum "${PKG_DIR}.tar.gz" > SHA256SUMS)
+          ls -lh dist/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS

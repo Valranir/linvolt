@@ -1,0 +1,74 @@
+name: Hardware Compatibility Report
+description: Report how linvolt behaves on your Intel CPU, firmware, and Linux distribution
+title: "[Hardware Report]: "
+labels: ["hardware-compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping verify `linvolt` on real Intel hardware!
+        **Safety first:** If you only want to check hardware compatibility without writing any registers, run:
+        ```bash
+        sudo linvolt-cli --direct --read-only status
+        ```
+        Or use **Export Diagnostics JSON** under *Profiles & Safety* in `linvolt-gui`.
+
+  - type: dropdown
+    id: cpu_family
+    attributes:
+      label: Intel CPU Family
+      options:
+        - "8th / 9th Gen (Coffee Lake)"
+        - "10th Gen (Comet Lake)"
+        - "11th Gen (Tiger / Rocket Lake)"
+        - "12th Gen (Alder Lake H/HX/K)"
+        - "13th / 14th Gen (Raptor Lake H/HX/K)"
+        - "Core Ultra (Meteor Lake / Arrow Lake)"
+        - "4th–7th Gen (Haswell–Kaby Lake)"
+        - "Other / Unknown"
+    validations:
+      required: true
+
+  - type: input
+    id: hardware_model
+    attributes:
+      label: Exact CPU Model & Laptop / Motherboard
+      placeholder: "e.g., Intel Core i7-12700H — Lenovo Legion 5 Pro (16IAH7H)"
+    validations:
+      required: true
+
+  - type: input
+    id: os_kernel
+    attributes:
+      label: Linux Distribution & Kernel Version
+      placeholder: "e.g., Arch Linux / NixOS 25.05 — Linux 6.12"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Hardware & Firmware Checks (check everything you observed)
+      options:
+        - label: "Read-only status / live telemetry works cleanly (`linvolt-cli status`)"
+        - label: "FIVR undervolting works and readback matches requested mV (`FIVR Unlocked`)"
+        - label: "BIOS OC Lock / Undervolt Protection blocks FIVR writes (`FIVR Locked`)"
+        - label: "PL1 / PL2 MSR and MMIO power limits match & enforce under load"
+        - label: "HWP EPP / P-core & E-core (or Unified) frequency bounds work"
+        - label: "Active profile restores automatically after Suspend / Resume"
+        - label: "AC / Battery automatic profile switching works"
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Output of `linvolt-cli status` or `Export Diagnostics JSON`
+      description: Paste the output of `linvolt-cli status` (or `sudo linvolt-cli --direct --read-only status`, or Diagnostics JSON). No personal paths or secrets are included.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional Notes (optional)
+      description: Mention any EC/MMIO drift, TS-Bench stability notes, BIOS settings changed, or errors from `journalctl -u linvoltd`.
