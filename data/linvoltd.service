@@ -12,6 +12,7 @@ RestartSec=3
 
 # Ensure /run/linvolt, /var/lib/linvolt, and /etc/linvolt exist with clean ownership
 RuntimeDirectory=linvolt
+RuntimeDirectoryPreserve=yes
 StateDirectory=linvolt
 ConfigurationDirectory=linvolt
 

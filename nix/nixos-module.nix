@@ -202,6 +202,7 @@ in
         RestartSec = 3;
 
         RuntimeDirectory = "linvolt";
+        RuntimeDirectoryPreserve = "yes";
         StateDirectory = "linvolt";
         ConfigurationDirectory = "linvolt";
 
