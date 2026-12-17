@@ -214,8 +214,8 @@ impl BenchmarkView {
             .spacing(18)
             .margin_top(24)
             .margin_bottom(24)
-            .margin_start(18)
-            .margin_end(18)
+            .margin_start(24)
+            .margin_end(24)
             .build();
 
         // 1. Configuration PreferencesGroup
@@ -233,12 +233,16 @@ impl BenchmarkView {
         threads_row.set_subtitle(&format!(
             "Number of concurrent benchmark threads (1 – {max_threads})"
         ));
+        threads_row.set_title_lines(1);
+        threads_row.set_subtitle_lines(1);
         threads_row.set_numeric(true);
 
         let workload_model = gtk4::StringList::new(&WORKLOAD_LABELS);
         let workload_row = adw::ComboRow::builder()
             .title("Workload")
             .subtitle("Fixed total compute steps split across worker threads")
+            .title_lines(1)
+            .subtitle_lines(1)
             .model(&workload_model)
             .selected(0)
             .build();
@@ -252,6 +256,8 @@ impl BenchmarkView {
         let execution_row = adw::ActionRow::builder()
             .title("Benchmark Execution")
             .subtitle("Ready to run dual-pass integrity verification")
+            .title_lines(1)
+            .subtitle_lines(1)
             .build();
         execution_row.add_suffix(&start_stop_btn);
 
@@ -299,29 +305,35 @@ impl BenchmarkView {
             .text("0%")
             .build();
 
-        let results_flow = gtk4::FlowBox::builder()
-            .homogeneous(true)
-            .min_children_per_line(1)
-            .max_children_per_line(4)
-            .column_spacing(12)
-            .row_spacing(12)
-            .selection_mode(gtk4::SelectionMode::None)
+        let results_strip = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .homogeneous(false)
+            .hexpand(true)
             .build();
 
-        let (elapsed_box, elapsed_label) = build_stat_cell("Elapsed Time", "-- s", &["title-1"]);
+        let (elapsed_box, elapsed_label) = build_stat_cell("Elapsed Time", "-- s", &["title-2"]);
         let (best_box, best_elapsed_label) =
-            build_stat_cell("Best Time", "-- s", &["title-1", "metric-healthy"]);
+            build_stat_cell("Best Time", "-- s", &["title-2", "metric-healthy"]);
         let (delta_box, delta_label) = build_stat_cell("Previous Run Delta", "-- (first run)", &[]);
         let (checksum_box, checksum_label) = build_stat_cell("Checksum", "--", &["dim-label"]);
 
-        results_flow.insert(&elapsed_box, -1);
-        results_flow.insert(&best_box, -1);
-        results_flow.insert(&delta_box, -1);
-        results_flow.insert(&checksum_box, -1);
+        let results_size_group = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+        results_size_group.add_widget(&elapsed_box);
+        results_size_group.add_widget(&best_box);
+        results_size_group.add_widget(&delta_box);
+        results_size_group.add_widget(&checksum_box);
+
+        results_strip.append(&elapsed_box);
+        results_strip.append(&build_vertical_divider());
+        results_strip.append(&best_box);
+        results_strip.append(&build_vertical_divider());
+        results_strip.append(&delta_box);
+        results_strip.append(&build_vertical_divider());
+        results_strip.append(&checksum_box);
 
         progress_inner.append(&progress_header);
         progress_inner.append(&progress_bar);
-        progress_inner.append(&results_flow);
+        progress_inner.append(&results_strip);
         progress_card.append(&progress_inner);
         container.append(&progress_card);
 
@@ -345,34 +357,38 @@ impl BenchmarkView {
             .css_classes(["heading"])
             .build();
 
-        let peak_flow = gtk4::FlowBox::builder()
-            .homogeneous(true)
-            .min_children_per_line(1)
-            .max_children_per_line(3)
-            .column_spacing(12)
-            .row_spacing(12)
-            .selection_mode(gtk4::SelectionMode::None)
+        let peak_strip = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .homogeneous(false)
+            .hexpand(true)
             .build();
 
         let (power_box, peak_power_label) =
-            build_stat_cell("Peak Power", "-- W", &["title-1", "metric-power"]);
+            build_stat_cell("Peak Power", "-- W", &["title-2", "metric-power"]);
         let (temp_box, peak_temp_label) =
-            build_stat_cell("Peak Temp", "-- °C", &["title-1", "metric-temp"]);
+            build_stat_cell("Peak Temp", "-- °C", &["title-2", "metric-temp"]);
         let (limits_box, throttling_label) =
             build_stat_cell("Throttling Observed", "None", &["metric-healthy"]);
 
-        peak_flow.insert(&power_box, -1);
-        peak_flow.insert(&temp_box, -1);
-        peak_flow.insert(&limits_box, -1);
+        let peak_size_group = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+        peak_size_group.add_widget(&power_box);
+        peak_size_group.add_widget(&temp_box);
+        peak_size_group.add_widget(&limits_box);
+
+        peak_strip.append(&power_box);
+        peak_strip.append(&build_vertical_divider());
+        peak_strip.append(&temp_box);
+        peak_strip.append(&build_vertical_divider());
+        peak_strip.append(&limits_box);
 
         peak_inner.append(&peak_title);
-        peak_inner.append(&peak_flow);
+        peak_inner.append(&peak_strip);
         peak_card.append(&peak_inner);
         container.append(&peak_card);
 
         let clamp = adw::Clamp::builder()
-            .maximum_size(920)
-            .tightening_threshold(600)
+            .maximum_size(1040)
+            .tightening_threshold(680)
             .child(&container)
             .build();
 
@@ -539,9 +555,11 @@ impl BenchmarkView {
         self.elapsed_label
             .set_text(&format!("{:.2} s", res.elapsed_secs));
         self.delta_label.set_text(&delta_text);
+        self.delta_label.set_tooltip_text(Some(&delta_text));
         self.refresh_best_label();
-        self.checksum_label
-            .set_text(&format!("0x{:016X}", res.checksum));
+        let checksum_text = format!("0x{:016X}", res.checksum);
+        self.checksum_label.set_text(&checksum_text);
+        self.checksum_label.set_tooltip_text(Some(&checksum_text));
         set_errors_badge(&self.errors_badge, res.errors);
 
         let status_subtitle = if res.cancelled {
@@ -637,10 +655,21 @@ impl BenchmarkView {
     }
 }
 
+fn build_vertical_divider() -> gtk4::Separator {
+    gtk4::Separator::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .margin_top(4)
+        .margin_bottom(4)
+        .build()
+}
+
 fn build_stat_cell(title: &str, initial: &str, value_classes: &[&str]) -> (gtk4::Box, gtk4::Label) {
     let vbox = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
         .spacing(4)
+        .hexpand(true)
+        .margin_start(8)
+        .margin_end(8)
         .build();
     let title_lbl = gtk4::Label::builder()
         .label(title)
@@ -649,12 +678,25 @@ fn build_stat_cell(title: &str, initial: &str, value_classes: &[&str]) -> (gtk4:
         .build();
     let mut classes = vec!["telemetry-value"];
     classes.extend_from_slice(value_classes);
-    let val_lbl = gtk4::Label::builder()
-        .label(initial)
-        .xalign(0.0)
-        .wrap(true)
-        .css_classes(classes)
-        .build();
+    let is_title = value_classes.contains(&"title-2");
+    let val_lbl = if is_title {
+        gtk4::Label::builder()
+            .label(initial)
+            .xalign(0.0)
+            .hexpand(true)
+            .css_classes(classes)
+            .build()
+    } else {
+        gtk4::Label::builder()
+            .label(initial)
+            .xalign(0.0)
+            .hexpand(true)
+            .wrap(false)
+            .max_width_chars(1)
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
+            .css_classes(classes)
+            .build()
+    };
     vbox.append(&title_lbl);
     vbox.append(&val_lbl);
     (vbox, val_lbl)

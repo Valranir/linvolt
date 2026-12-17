@@ -326,15 +326,15 @@ impl WindowController {
             self.status_pill.remove_css_class(cls);
         }
         let accent = if snap.safe_mode {
-            "metric-danger"
+            Some("metric-danger")
         } else if has_unapplied_edits || snap.dirty {
-            "metric-warning"
-        } else if snap.is_mock {
-            "metric-power"
+            Some("metric-warning")
         } else {
-            "metric-healthy"
+            None
         };
-        self.status_pill.add_css_class(accent);
+        if let Some(cls) = accent {
+            self.status_pill.add_css_class(cls);
+        }
     }
 
     fn refresh(&self, push_chart_sample: bool, force_reset_draft: bool, force_error_toast: bool) {
@@ -468,10 +468,12 @@ pub fn build_main_window(
     let profile_list_model = gtk4::StringList::new(&[]);
     let profile_dropdown =
         gtk4::DropDown::new(Some(profile_list_model.clone()), gtk4::Expression::NONE);
+    profile_dropdown.set_valign(gtk4::Align::Center);
     profile_dropdown.set_tooltip_text(Some("Select active tuning profile"));
 
     let status_pill = gtk4::Label::builder()
         .label("Connected")
+        .valign(gtk4::Align::Center)
         .css_classes(["status-pill"])
         .build();
 

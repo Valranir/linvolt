@@ -163,12 +163,14 @@ fn update_compare_row(
     let summary = format_msr_vs_mmio(msr_w, mmio_w);
     if let Some(msr) = msr_w {
         if let Some(mismatch_msg) = detect_mmio_mismatch(msr, mmio_w) {
-            row.set_subtitle(&format!("{summary} — {mismatch_msg}"));
+            row.set_subtitle(&format!("{summary}  ·  EC limit lower"));
+            row.set_tooltip_text(Some(&mismatch_msg));
             row.add_css_class("warning");
             set_compare_badge(badge, "badge-latched", "EC Clamped");
             return;
         }
         row.set_subtitle(&summary);
+        row.set_tooltip_text(None);
         row.remove_css_class("warning");
         if mmio_w.is_some() {
             set_compare_badge(badge, "badge-clear", "Synced");
@@ -177,6 +179,7 @@ fn update_compare_row(
         }
     } else {
         row.set_subtitle(&summary);
+        row.set_tooltip_text(None);
         row.remove_css_class("warning");
         set_compare_badge(badge, "badge-clear", "N/A");
     }
@@ -232,8 +235,8 @@ impl TplView {
             .spacing(18)
             .margin_top(24)
             .margin_bottom(24)
-            .margin_start(18)
-            .margin_end(18)
+            .margin_start(24)
+            .margin_end(24)
             .build();
 
         // 1. Power Limit 1 (PL1 — Sustained)
@@ -245,6 +248,8 @@ impl TplView {
         let pl1_enabled = adw::SwitchRow::builder()
             .title("Enable PL1")
             .subtitle("Enforce sustained package power limit")
+            .title_lines(1)
+            .subtitle_lines(1)
             .active(true)
             .build();
         let pl1_watts = build_watts_spin_row(
@@ -261,6 +266,8 @@ impl TplView {
         let pl1_clamped = adw::SwitchRow::builder()
             .title("Clamp PL1")
             .subtitle("Allow clocks below nominal base frequency to stay within PL1")
+            .title_lines(1)
+            .subtitle_lines(1)
             .active(true)
             .build();
 
@@ -279,6 +286,8 @@ impl TplView {
         let pl2_enabled = adw::SwitchRow::builder()
             .title("Enable PL2")
             .subtitle("Enforce short-term turbo burst power limit")
+            .title_lines(1)
+            .subtitle_lines(1)
             .active(true)
             .build();
         let pl2_watts = build_watts_spin_row(
@@ -295,6 +304,8 @@ impl TplView {
         let pl2_clamped = adw::SwitchRow::builder()
             .title("Clamp PL2")
             .subtitle("Allow turbo clamping below base clock to stay within PL2")
+            .title_lines(1)
+            .subtitle_lines(1)
             .active(false)
             .build();
 
@@ -306,7 +317,7 @@ impl TplView {
 
         // 3. MMIO & Firmware Sync
         let mmio_group = adw::PreferencesGroup::builder()
-            .title("MMIO & Firmware Sync")
+            .title("MMIO &amp; Firmware Sync")
             .description(
                 "Compare MSR 0x610 against intel-rapl-mmio and manage hardware lock bit 63.",
             )
@@ -315,6 +326,8 @@ impl TplView {
         let sync_mmio = adw::SwitchRow::builder()
             .title("Sync MMIO (intel-rapl-mmio)")
             .subtitle("Mirror PL1 and PL2 limits to MMIO powercap sysfs alongside MSR 0x610")
+            .title_lines(1)
+            .subtitle_lines(1)
             .active(true)
             .build();
 
@@ -326,6 +339,8 @@ impl TplView {
         let pl1_compare_row = adw::ActionRow::builder()
             .title("PL1 MSR vs MMIO")
             .subtitle("MSR: N/A  |  MMIO: N/A")
+            .title_lines(1)
+            .subtitle_lines(1)
             .build();
         pl1_compare_row.add_suffix(&pl1_compare_badge);
 
@@ -337,12 +352,16 @@ impl TplView {
         let pl2_compare_row = adw::ActionRow::builder()
             .title("PL2 MSR vs MMIO")
             .subtitle("MSR: N/A  |  MMIO: N/A")
+            .title_lines(1)
+            .subtitle_lines(1)
             .build();
         pl2_compare_row.add_suffix(&pl2_compare_badge);
 
         let allow_lock_row = adw::SwitchRow::builder()
             .title("Hardware Lock (MSR 0x610 Bit 63)")
             .subtitle("Lock power limits until next reboot (irreversible in software)")
+            .title_lines(1)
+            .subtitle_lines(1)
             .active(false)
             .build();
 
@@ -353,8 +372,8 @@ impl TplView {
         container.append(&mmio_group);
 
         let clamp = adw::Clamp::builder()
-            .maximum_size(920)
-            .tightening_threshold(600)
+            .maximum_size(1040)
+            .tightening_threshold(680)
             .child(&container)
             .build();
 
@@ -650,6 +669,8 @@ fn build_watts_spin_row(title: &str, subtitle: &str, initial: f64) -> adw::SpinR
     let row = adw::SpinRow::new(Some(&adj), 1.0, 1);
     row.set_title(title);
     row.set_subtitle(subtitle);
+    row.set_title_lines(1);
+    row.set_subtitle_lines(1);
     row.set_numeric(true);
     row
 }
@@ -672,6 +693,8 @@ fn build_tau_spin_row(
     let row = adw::SpinRow::new(Some(&adj), step_increment, 3);
     row.set_title(title);
     row.set_subtitle(subtitle);
+    row.set_title_lines(1);
+    row.set_subtitle_lines(1);
     row.set_numeric(true);
     row
 }

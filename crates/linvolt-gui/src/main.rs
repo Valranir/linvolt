@@ -78,6 +78,7 @@ fn run() -> Result<ExitCode, String> {
         .build();
 
     app.connect_startup(|_| {
+        adw::StyleManager::default().set_color_scheme(adw::ColorScheme::PreferDark);
         if let Some(display) = gtk4::gdk::Display::default() {
             let provider = gtk4::CssProvider::new();
             provider.load_from_string(STYLE_CSS);

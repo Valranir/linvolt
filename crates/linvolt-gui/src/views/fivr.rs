@@ -121,8 +121,8 @@ impl FivrView {
             .spacing(18)
             .margin_top(24)
             .margin_bottom(24)
-            .margin_start(18)
-            .margin_end(18)
+            .margin_start(24)
+            .margin_end(24)
             .build();
 
         // 1. Voltage Coupling group (Link Core & Cache)
@@ -132,8 +132,10 @@ impl FivrView {
             .build();
 
         let link_switch = adw::SwitchRow::builder()
-            .title("Link Core & Cache")
+            .title("Link Core &amp; Cache")
             .subtitle("Mirror Core offset changes onto Cache (and vice versa)")
+            .title_lines(1)
+            .subtitle_lines(1)
             .active(true)
             .build();
         coupling_group.add(&link_switch);
@@ -147,11 +149,17 @@ impl FivrView {
             )
             .build();
 
+        let readback_group = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+        let scale_group = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+        let spin_group = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+
         let mut planes = Vec::with_capacity(VoltagePlane::ALL.len());
         for plane in VoltagePlane::ALL {
             let row = adw::ActionRow::builder()
                 .title(plane.to_string())
                 .subtitle(plane_subtitle(plane))
+                .title_lines(1)
+                .subtitle_lines(1)
                 .build();
 
             let locked_badge = gtk4::Label::builder()
@@ -178,7 +186,7 @@ impl FivrView {
                 .draw_value(false)
                 .digits(1)
                 .round_digits(1)
-                .width_request(180)
+                .width_request(150)
                 .valign(gtk4::Align::Center)
                 .build();
 
@@ -187,10 +195,15 @@ impl FivrView {
                 .adjustment(&spin_adj)
                 .climb_rate(1.0)
                 .digits(1)
+                .width_chars(6)
                 .numeric(true)
                 .valign(gtk4::Align::Center)
                 .css_classes(["numeric"])
                 .build();
+
+            readback_group.add_widget(&readback_label);
+            scale_group.add_widget(&scale);
+            spin_group.add_widget(&spin);
 
             let controls_box = gtk4::Box::builder()
                 .orientation(gtk4::Orientation::Horizontal)
@@ -215,8 +228,8 @@ impl FivrView {
         container.append(&planes_group);
 
         let clamp = adw::Clamp::builder()
-            .maximum_size(920)
-            .tightening_threshold(600)
+            .maximum_size(1040)
+            .tightening_threshold(680)
             .child(&container)
             .build();
 

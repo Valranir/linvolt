@@ -38,6 +38,30 @@ pub struct GuiSnapshot {
     pub telemetry: TelemetrySnapshot,
     pub msr_access: MsrAccess,
     pub is_mock: bool,
+    #[serde(default)]
+    pub cpu_model: String,
+}
+
+/// Extracts and cleans the Intel CPU brand string from `/proc/cpuinfo` text.
+pub fn parse_cpu_model_name(cpuinfo: &str) -> Option<String> {
+    let line = cpuinfo
+        .lines()
+        .find(|line| line.trim_start().starts_with("model name"))?;
+    let (_, raw) = line.split_once(':')?;
+    let stripped = raw.replace("(R)", "").replace("(TM)", "");
+    let cleaned = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn detect_local_cpu_model() -> String {
+    std::fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|text| parse_cpu_model_name(&text))
+        .unwrap_or_else(|| "Intel CPU".to_string())
 }
 
 /// Abstract client interface shared by `MockGuiClient` and `DbusGuiClient`.
@@ -178,7 +202,8 @@ fn advance_mock_energy(state: &mut MockGuiState) {
         .and_then(|t| t.pl1.as_ref())
         .map(|p| p.watts)
         .unwrap_or(state.baseline.tpl.pl1.watts);
-    let wave = ((state.sample_step as f64) * 0.35).sin() * 6.0;
+    let step = state.sample_step as f64;
+    let wave = (step * 0.27).sin() * 6.5 + (step * 0.11).cos() * 3.5;
     let sim_watts = (pl1_w * 0.55 + wave).clamp(8.0, pl1_w.max(12.0));
     state.sample_step = state.sample_step.wrapping_add(1);
 
@@ -188,6 +213,61 @@ fn advance_mock_energy(state: &mut MockGuiState) {
         "class/powercap/intel-rapl:0/energy_uj",
         &state.energy_counter_uj.to_string(),
     );
+
+    // Correlate simulated package & per-core temperatures gently with power draw.
+    let pkg_temp_c = (40.0 + sim_watts * 0.34 + (step * 0.18).sin() * 1.4).clamp(35.0, 92.0);
+    let _ = state.backend.write_sysfs(
+        "class/hwmon/hwmon0/temp1_input",
+        &((pkg_temp_c * 1000.0).round() as u64).to_string(),
+    );
+    for core_idx in 0..10u64 {
+        let delta = ((core_idx as f64 * 0.9 + step * 0.22).sin() * 2.5) - 1.5;
+        let core_c = (pkg_temp_c + delta).clamp(34.0, 91.0);
+        let _ = state.backend.write_sysfs(
+            &format!("class/hwmon/hwmon0/temp{}_input", core_idx + 2),
+            &((core_c * 1000.0).round() as u64).to_string(),
+        );
+    }
+
+    // Subtle live clock variation respecting each policy's scaling_min/max_freq.
+    let turbo_disabled = state
+        .backend
+        .read_sysfs("devices/system/cpu/intel_pstate/no_turbo")
+        .ok()
+        .is_some_and(|v| v.trim() == "1");
+    let load_ratio =
+        ((sim_watts / pl1_w.max(15.0)) * 0.85 + (step * 0.19).cos() * 0.08 + 0.15).clamp(0.15, 1.0);
+    for policy_id in 0..16u64 {
+        let min_khz = state
+            .backend
+            .read_sysfs(&format!(
+                "devices/system/cpu/cpufreq/policy{policy_id}/scaling_min_freq"
+            ))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(800_000);
+        let max_khz = state
+            .backend
+            .read_sysfs(&format!(
+                "devices/system/cpu/cpufreq/policy{policy_id}/scaling_max_freq"
+            ))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(if policy_id < 12 { 4_600_000 } else { 3_400_000 });
+        let effective_max = if turbo_disabled {
+            max_khz.min(2_500_000)
+        } else {
+            max_khz
+        }
+        .max(min_khz);
+        let jitter = ((policy_id as f64 * 0.7 + step * 0.31).sin() * 0.04).clamp(-0.04, 0.04);
+        let frac = (load_ratio + jitter).clamp(0.05, 1.0);
+        let cur_khz = (min_khz as f64 + (effective_max - min_khz) as f64 * frac).round() as u64;
+        let _ = state.backend.write_sysfs(
+            &format!("devices/system/cpu/cpufreq/policy{policy_id}/scaling_cur_freq"),
+            &cur_khz.to_string(),
+        );
+    }
 }
 
 impl GuiClient for MockGuiClient {
@@ -230,6 +310,7 @@ impl GuiClient for MockGuiClient {
             telemetry,
             msr_access: state.backend.msr_access(),
             is_mock: true,
+            cpu_model: "13th Gen Intel Core i5-13450HX".to_string(),
         })
     }
 
@@ -464,6 +545,7 @@ struct DaemonStatusView {
 pub struct DbusGuiClient {
     proxy: Daemon1Proxy<'static>,
     locked_planes: Mutex<BTreeSet<VoltagePlane>>,
+    cpu_model: String,
 }
 
 impl DbusGuiClient {
@@ -483,6 +565,7 @@ impl DbusGuiClient {
         Ok(Self {
             proxy,
             locked_planes: Mutex::new(BTreeSet::new()),
+            cpu_model: detect_local_cpu_model(),
         })
     }
 
@@ -667,6 +750,7 @@ impl GuiClient for DbusGuiClient {
             telemetry: status.hardware.telemetry,
             msr_access: status.hardware.msr_access,
             is_mock: false,
+            cpu_model: self.cpu_model.clone(),
         })
     }
 
@@ -1117,5 +1201,15 @@ mod tests {
         valid.fivr.insert(VoltagePlane::Core, -50.0);
         valid.fivr.insert(VoltagePlane::Gpu, 0.0);
         assert!(validate_profile_before_dbus(&valid).is_ok());
+    }
+
+    #[test]
+    fn parse_cpu_model_name_cleans_intel_brand_string() {
+        let sample = "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: 13th Gen Intel(R) Core(TM) i5-13450HX\n";
+        assert_eq!(
+            parse_cpu_model_name(sample).as_deref(),
+            Some("13th Gen Intel Core i5-13450HX")
+        );
+        assert_eq!(parse_cpu_model_name("processor : 0\n"), None);
     }
 }

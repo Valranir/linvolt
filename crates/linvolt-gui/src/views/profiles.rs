@@ -176,8 +176,8 @@ impl ProfilesView {
             .spacing(18)
             .margin_top(24)
             .margin_bottom(24)
-            .margin_start(18)
-            .margin_end(18)
+            .margin_start(24)
+            .margin_end(24)
             .build();
 
         // 1. Profiles Management PreferencesGroup
@@ -191,7 +191,8 @@ impl ProfilesView {
         let new_profile_entry = gtk4::Entry::builder()
             .placeholder_text("New profile name")
             .valign(gtk4::Align::Center)
-            .width_chars(18)
+            .width_chars(15)
+            .max_width_chars(18)
             .build();
         let create_profile_btn = gtk4::Button::builder()
             .label("Clone Active")
@@ -211,6 +212,8 @@ impl ProfilesView {
         let new_profile_row = adw::ActionRow::builder()
             .title("Create / Clone Profile")
             .subtitle("Enter a unique name to clone the currently active profile")
+            .title_lines(1)
+            .subtitle_lines(1)
             .build();
         new_profile_row.add_suffix(&new_profile_controls);
         profiles_group.add(&new_profile_row);
@@ -218,7 +221,7 @@ impl ProfilesView {
 
         // 2. Auto-Switching & Daemon Safety PreferencesGroup
         let daemon_group = adw::PreferencesGroup::builder()
-            .title("Auto-Switching & Daemon Safety")
+            .title("Auto-Switching &amp; Daemon Safety")
             .description("Configure AC/Battery profile triggers, EC enforcement polling, and confirmation watchdog.")
             .build();
 
@@ -226,6 +229,8 @@ impl ProfilesView {
         let ac_row = adw::ComboRow::builder()
             .title("AC Power Profile")
             .subtitle("Profile applied automatically when AC power is connected")
+            .title_lines(1)
+            .subtitle_lines(1)
             .model(&ac_model)
             .build();
 
@@ -233,6 +238,8 @@ impl ProfilesView {
         let battery_row = adw::ComboRow::builder()
             .title("Battery Power Profile")
             .subtitle("Profile applied automatically when running on battery")
+            .title_lines(1)
+            .subtitle_lines(1)
             .model(&battery_model)
             .build();
 
@@ -241,11 +248,15 @@ impl ProfilesView {
         enforce_row.set_title("EC Enforcement Interval (s)");
         enforce_row
             .set_subtitle("Periodically re-apply limits against EC overrides (0 = Disabled)");
+        enforce_row.set_title_lines(1);
+        enforce_row.set_subtitle_lines(1);
         enforce_row.set_numeric(true);
 
         let watchdog_row = adw::SwitchRow::builder()
             .title("Apply Confirmation Watchdog (15s)")
             .subtitle("Automatically revert unconfirmed tuning changes after 15 seconds")
+            .title_lines(1)
+            .subtitle_lines(1)
             .active(true)
             .build();
 
@@ -257,7 +268,7 @@ impl ProfilesView {
 
         // 3. Safety & Diagnostics PreferencesGroup
         let safety_group = adw::PreferencesGroup::builder()
-            .title("Safety & Diagnostics")
+            .title("Safety &amp; Diagnostics")
             .description("Recover from crash-guard Safe Mode or export full hardware diagnostics.")
             .build();
 
@@ -283,18 +294,25 @@ impl ProfilesView {
         let safe_mode_row = adw::ActionRow::builder()
             .title("Crash-Guard Safe Mode")
             .subtitle("Normal operation — hardware guardrails active")
+            .title_lines(1)
+            .subtitle_lines(1)
             .build();
         safe_mode_row.add_suffix(&safe_mode_controls);
 
-        let export_diag_btn = gtk4::Button::builder()
+        let export_content = adw::ButtonContent::builder()
             .icon_name("edit-copy-symbolic")
             .label("Export JSON")
+            .build();
+        let export_diag_btn = gtk4::Button::builder()
+            .child(&export_content)
             .valign(gtk4::Align::Center)
             .tooltip_text("Copy diagnostics JSON to clipboard")
             .build();
         let export_diag_row = adw::ActionRow::builder()
             .title("Export Diagnostics JSON")
             .subtitle("Copy hardware readings, active profile, and telemetry snapshot to clipboard")
+            .title_lines(1)
+            .subtitle_lines(1)
             .activatable_widget(&export_diag_btn)
             .build();
         export_diag_row.add_suffix(&export_diag_btn);
@@ -304,8 +322,8 @@ impl ProfilesView {
         container.append(&safety_group);
 
         let clamp = adw::Clamp::builder()
-            .maximum_size(920)
-            .tightening_threshold(600)
+            .maximum_size(1040)
+            .tightening_threshold(680)
             .child(&container)
             .build();
 
@@ -471,6 +489,9 @@ impl ProfilesView {
             let row = adw::ActionRow::builder()
                 .title(name)
                 .subtitle(&subtitle)
+                .title_lines(1)
+                .subtitle_lines(1)
+                .use_markup(false)
                 .build();
 
             let actions_box = gtk4::Box::builder()

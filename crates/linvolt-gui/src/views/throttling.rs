@@ -166,25 +166,29 @@ impl ThrottlingView {
             .spacing(18)
             .margin_top(24)
             .margin_bottom(24)
-            .margin_start(18)
-            .margin_end(18)
+            .margin_start(24)
+            .margin_end(24)
             .build();
 
         // 1. Thermal & Throttling group
         let thermal_group = adw::PreferencesGroup::builder()
-            .title("Thermal & Throttling")
+            .title("Thermal &amp; Throttling")
             .description("PROCHOT assertions, thermal target offset, and Intel Turbo Boost.")
             .build();
 
         let bd_prochot_row = adw::SwitchRow::builder()
             .title("BD PROCHOT")
             .subtitle("Allow external motherboard signals to trigger CPU throttling (MSR 0x1FC)")
+            .title_lines(1)
+            .subtitle_lines(1)
             .active(true)
             .build();
 
         let prochot_row = adw::ActionRow::builder()
             .title("PROCHOT Offset (°C)")
             .subtitle(format_effective_tjmax(DEFAULT_TJMAX_C, 0))
+            .title_lines(1)
+            .subtitle_lines(1)
             .build();
 
         let max_offset = f64::from(MAX_PROCHOT_OFFSET_C);
@@ -194,7 +198,7 @@ impl ThrottlingView {
             .adjustment(&scale_adj)
             .draw_value(false)
             .digits(0)
-            .width_request(180)
+            .width_request(150)
             .valign(gtk4::Align::Center)
             .build();
 
@@ -203,6 +207,7 @@ impl ThrottlingView {
             .adjustment(&spin_adj)
             .climb_rate(1.0)
             .digits(0)
+            .width_chars(4)
             .numeric(true)
             .valign(gtk4::Align::Center)
             .css_classes(["numeric"])
@@ -220,6 +225,8 @@ impl ThrottlingView {
         let turbo_row = adw::SwitchRow::builder()
             .title("Disable Turbo Boost")
             .subtitle("Cap CPU clocks at base frequency (intel_pstate/no_turbo)")
+            .title_lines(1)
+            .subtitle_lines(1)
             .active(false)
             .build();
 
@@ -240,6 +247,8 @@ impl ThrottlingView {
         let epp_row = adw::ComboRow::builder()
             .title("Energy Performance Preference")
             .subtitle("Hardware P-states preference hint (energy_performance_preference)")
+            .title_lines(1)
+            .subtitle_lines(1)
             .model(&epp_model)
             .build();
         epp_group.add(&epp_row);
@@ -268,8 +277,8 @@ impl ThrottlingView {
         container.append(&global_pair.group);
 
         let clamp = adw::Clamp::builder()
-            .maximum_size(920)
-            .tightening_threshold(600)
+            .maximum_size(1040)
+            .tightening_threshold(680)
             .child(&container)
             .build();
 
@@ -787,6 +796,8 @@ fn build_freq_group(title: &str, description: &str, prefix: &str) -> FreqSpinPai
     let min_row = adw::SpinRow::new(Some(&min_adj), 100.0, 0);
     min_row.set_title(&format!("{prefix} Minimum Frequency (MHz)"));
     min_row.set_subtitle("Hardware range: -- MHz");
+    min_row.set_title_lines(1);
+    min_row.set_subtitle_lines(1);
     min_row.set_numeric(true);
 
     let max_adj = gtk4::Adjustment::new(
@@ -800,6 +811,8 @@ fn build_freq_group(title: &str, description: &str, prefix: &str) -> FreqSpinPai
     let max_row = adw::SpinRow::new(Some(&max_adj), 100.0, 0);
     max_row.set_title(&format!("{prefix} Maximum Frequency (MHz)"));
     max_row.set_subtitle("Hardware range: -- MHz");
+    max_row.set_title_lines(1);
+    max_row.set_subtitle_lines(1);
     max_row.set_numeric(true);
 
     group.add(&min_row);

@@ -1,28 +1,23 @@
-/* Libadwaita-native stylesheet with theme-adaptive semantic accents and badges */
+/* Native Libadwaita precision telemetry stylesheet (GTK 4.14 / Libadwaita 1.5) */
 
 .telemetry-value {
-  font-family: "Fira Code", monospace;
   font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
   font-weight: 700;
 }
 
-.status-pill {
-  padding: 4px 10px;
-  border-radius: 9999px;
-  font-size: 0.85em;
+.micro-label {
+  font-size: 0.82em;
   font-weight: 600;
-  background-color: @card_bg_color;
+  padding: 1px 0;
+  color: alpha(@window_fg_color, 0.68);
+}
+
+.metric-power,
+.metric-temp,
+.metric-clock,
+.metric-accent {
   color: @window_fg_color;
-  border: 1px solid alpha(@window_fg_color, 0.20);
-  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
-}
-
-.metric-power {
-  color: @accent_color;
-}
-
-.metric-temp {
-  color: @warning_color;
 }
 
 .metric-healthy {
@@ -37,62 +32,114 @@
   color: @error_color;
 }
 
-.badge-active {
-  padding: 3px 9px;
-  border-radius: 9999px;
-  font-size: 0.8em;
-  font-weight: 700;
-  color: @error_color;
-  background-color: alpha(@error_color, 0.14);
-  border: 1px solid alpha(@error_color, 0.38);
-  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+progressbar.telemetry-bar trough {
+  min-height: 3px;
+  border-radius: 2px;
+  background-color: alpha(@window_fg_color, 0.12);
 }
 
-.badge-latched {
+progressbar.telemetry-bar progress {
+  min-height: 3px;
+  border-radius: 2px;
+  background-color: alpha(@window_fg_color, 0.55);
+}
+
+progressbar.bar-power progress {
+  background-color: @accent_color;
+}
+
+progressbar.bar-temp progress {
+  background-color: alpha(@window_fg_color, 0.55);
+}
+
+progressbar.bar-temp-warm progress {
+  background-color: @warning_color;
+}
+
+progressbar.bar-temp-hot progress {
+  background-color: @error_color;
+}
+
+progressbar.bar-clock progress {
+  background-color: alpha(@window_fg_color, 0.45);
+}
+
+.status-pill,
+.chip-pill {
   padding: 3px 9px;
-  border-radius: 9999px;
-  font-size: 0.8em;
-  font-weight: 700;
-  color: @warning_color;
-  background-color: alpha(@warning_color, 0.14);
-  border: 1px solid alpha(@warning_color, 0.38);
-  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+  border-radius: 6px;
+  font-size: 0.82em;
+  font-weight: 600;
+  background-color: @card_bg_color;
+  color: alpha(@window_fg_color, 0.78);
 }
 
 .badge-clear {
-  padding: 3px 9px;
-  border-radius: 9999px;
-  font-size: 0.8em;
+  padding: 2px 0;
+  border-radius: 5px;
+  font-size: 0.82em;
   font-weight: 600;
-  background-color: @card_bg_color;
-  color: @window_fg_color;
-  border: 1px solid alpha(@window_fg_color, 0.18);
-  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+  background-color: transparent;
+  color: alpha(@window_fg_color, 0.46);
 }
 
 .badge-healthy {
   padding: 3px 9px;
-  border-radius: 9999px;
-  font-size: 0.8em;
-  font-weight: 700;
+  border-radius: 6px;
+  font-size: 0.82em;
+  font-weight: 600;
   color: @success_color;
-  background-color: alpha(@success_color, 0.14);
-  border: 1px solid alpha(@success_color, 0.38);
-  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+  background-color: alpha(@success_color, 0.13);
 }
 
+.badge-latched,
 .bios-locked-badge {
   padding: 3px 9px;
-  border-radius: 9999px;
-  font-size: 0.8em;
-  font-weight: 700;
+  border-radius: 6px;
+  font-size: 0.82em;
+  font-weight: 600;
   color: @warning_color;
-  background-color: alpha(@warning_color, 0.16);
-  border: 1px solid alpha(@warning_color, 0.40);
-  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+  background-color: alpha(@warning_color, 0.14);
+}
+
+.badge-active {
+  padding: 3px 9px;
+  border-radius: 6px;
+  font-size: 0.82em;
+  font-weight: 700;
+  color: @error_color;
+  background-color: alpha(@error_color, 0.16);
+}
+
+.stat-cell {
+  padding: 14px 16px;
+}
+
+.core-row {
+  padding: 3px 2px;
+}
+
+flowbox.flush-flowbox>flowboxchild {
+  padding: 0;
+  margin: 0;
+}
+
+.limit-tile {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background-color: alpha(@window_fg_color, 0.03);
+  transition: background-color 150ms ease;
+}
+
+.limit-tile-active {
+  background-color: alpha(@error_color, 0.11);
+}
+
+.limit-tile-latched {
+  background-color: alpha(@warning_color, 0.09);
 }
 
 .banner-warning {
   background-color: alpha(@warning_color, 0.14);
-  border-bottom: 1px solid alpha(@warning_color, 0.35);
+  border-bottom: 1px solid alpha(@warning_color, 0.28);
 }
