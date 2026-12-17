@@ -17,6 +17,27 @@
   <img src="https://img.shields.io/badge/NixOS-Module%20Included-5277c3?style=flat&logo=nixos&logoColor=white" alt="NixOS Module Included" />
 </p>
 
+<p align="center">
+  <img src="docs/assets/dashboard.png" alt="linvolt Dashboard showing live telemetry, power/thermal/frequency charts, per-core temperatures, and Limit Reasons on Intel Core i5-13450HX" width="900" />
+</p>
+
+<details>
+<summary>More Screenshots (FIVR, Power Limits, Throttling &amp; HWP, TS-Bench, Profiles &amp; Safety)</summary>
+
+| Voltage (FIVR) | Power (TPL &amp; MMIO) |
+|---|---|
+| ![FIVR Voltage Offsets](docs/assets/fivr.png) | ![Power Limits TPL](docs/assets/tpl.png) |
+
+| Throttling &amp; HWP | TS-Bench Integrity Test |
+|---|---|
+| ![Throttling and HWP](docs/assets/throttling.png) | ![TS-Bench Benchmark](docs/assets/benchmark.png) |
+
+| Profiles &amp; Safety |
+|---|
+| ![Profiles and Safety](docs/assets/profiles.png) |
+
+</details>
+
 ---
 
 ## Workspace Architecture
@@ -56,10 +77,32 @@
 
 ---
 
-## Intel CPU Compatibility
+## Hardware Compatibility Matrix
 
-- **Supported Generations:** Designed for **4th Gen (Haswell) through 14th Gen+ Intel Core** CPUs on Linux with the `msr` kernel module loaded and `intel_pstate` / `intel-rapl` available.
-- **BIOS / Plundervolt & Core Ultra Note:** Many laptops and OEM desktops ship with **Undervolt Protection**, **Plundervolt mitigations**, or **CFG/OC Lock** enabled in BIOS/UEFI firmware, which blocks or silently ignores `MSR 0x150` voltage offset writes. Likewise, **Intel Core Ultra** (Meteor Lake, Arrow Lake, Lunar Lake) and locked mobile SKUs generally restrict FIVR `MSR 0x150` undervolting in firmware. On locked platforms, `linvolt` reports `bios_locked` cleanly while TPL power limits, HWP EPP/frequency bounds, thermal/PROCHOT controls, and telemetry continue to function where exposed by the kernel and CPU.
+The table below reflects **only what has been verified on real hardware**. Each generation lists the architecture family along with the specific CPU model(s) tested so far, because firmware behavior (BIOS OC Lock, Undervolt Protection, EC/MMIO limits) varies by vendor and laptop/motherboard.
+
+| CPU Family | Verified Model(s) | FIVR Undervolt | PL1/PL2 &amp; MMIO | HWP &amp; Thermal | Suspend / Resume | Overall |
+|---|---|---|---|---|---|---|
+| **8th / 9th Gen (Coffee Lake)** | — | `Untested` | `Untested` | `Untested` | `Untested` | `Untested` |
+| **10th Gen (Comet Lake)** | — | `Untested` | `Untested` | `Untested` | `Untested` | `Untested` |
+| **11th Gen (Tiger / Rocket Lake)** | — | `Untested` | `Untested` | `Untested` | `Untested` | `Untested` |
+| **12th Gen (Alder Lake H/HX/K)** | — | `Untested` | `Untested` | `Untested` | `Untested` | `Untested` |
+| **13th / 14th Gen (Raptor Lake H/HX/K)** | `i5-13450HX` | `Supported` | `Supported` | `Supported` | `Untested` | `Supported` |
+| **Core Ultra (Meteor Lake / Arrow Lake)** | — | `Blocked by Firmware` | `Untested` | `Untested` | `Untested` | `Untested` |
+
+**Status Legend:**
+- **`Supported`**: Verified working with live readback / hardware enforcement on at least one real machine.
+- **`Partially Supported`**: Core tuning or telemetry works, with specific caveats (e.g., EC drift or partial domain lock).
+- **`Blocked by Firmware`**: Firmware/BIOS (e.g., Undervolt Protection, Plundervolt mitigation, Core Ultra lock) prevents `MSR 0x150` undervolting; TPL, HWP, thermal controls, and telemetry still work where exposed.
+- **`Untested`**: Not yet verified on physical hardware in that generation.
+
+**Important Firmware &amp; Hardware Checks:**
+- **BIOS OC Lock &amp; Undervolt Protection:** Many laptops ship with `Undervolt Protection` or `OC Lock` enabled in UEFI/BIOS, which causes `MSR 0x150` writes to fail readback or be ignored.
+- **MSR vs. MMIO Conflicts:** OEM embedded controllers frequently lower `intel-rapl-mmio` independently of `MSR 0x610`; `linvoltd` tracks both and reconciles drift automatically when `sync_mmio = true`.
+- **Suspend / Resume Persistence:** Intel CPU registers reset across `S3` / `s2idle` sleep; `linvoltd` listens to `systemd-logind`'s `PrepareForSleep` signal to reapply the active profile on wake.
+- *Older CPUs:* 4th–7th Gen (Haswell through Kaby Lake) share the same MSR interface, but are not actively tracked in the matrix above.
+
+Have an Intel system to test? Start with safe read-only diagnostics (`sudo linvolt-cli --direct --read-only status` or **Export Diagnostics JSON** in the GUI) and submit a [Hardware Compatibility Report](https://github.com/Valranir/linvolt/issues/new?template=hardware-report.yml).
 
 ---
 
@@ -102,6 +145,12 @@ sudo make uninstall
 ```
 
 *(Distro packagers can pass `DESTDIR=/path/to/pkgroot PREFIX=/usr` to `make install`.)*
+
+#### Polkit Authentication Agent (Wayland / Minimal WMs)
+
+Because `linvolt-gui` runs unprivileged and authorizes changes through Polkit, minimal compositors and window managers that do not ship a built-in authentication dialog (such as **Niri**, **Hyprland**, or **Sway**) must have a Polkit authentication agent running in the session:
+- **NixOS:** Add `security.soteria.enable = true;` (or another GTK/Qt Polkit agent) alongside `security.polkit.enable = true;`.
+- **Other Distros:** Ensure an agent such as `soteria`, `polkit-gnome`, or `lxqt-policykit` is started with your session.
 
 ---
 
