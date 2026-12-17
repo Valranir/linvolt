@@ -53,7 +53,7 @@
 
         meta = {
           description = "Hardware-safe Intel CPU voltage, power limit, thermal, and telemetry suite for Linux";
-          homepage = "https://github.com/linvolt/linvolt";
+          homepage = "https://github.com/Valranir/linvolt";
           license = pkgs.lib.licenses.gpl3Plus;
           platforms = [ system ];
           mainProgram = "linvolt-gui";

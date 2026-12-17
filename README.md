@@ -65,7 +65,7 @@
 
 ## Building & Installing
 
-### 1. Standard Linux Distributions (without Nix)
+### 1. Linux Distributions
 
 #### Install Build Dependencies
 
@@ -128,7 +128,7 @@ Add `linvolt` to your NixOS system flake inputs and enable `services.linvolt`:
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    linvolt.url = "github:<user>/linvolt";
+    linvolt.url = "github:Valranir/linvolt";
   };
 
   outputs = { nixpkgs, linvolt, ... }: {
