@@ -1,19 +1,14 @@
-# ⚡ linvolt — Hardware-Safe Intel CPU Tuning Suite for Linux
+# linvolt
 
-**Direct, auditable Intel CPU voltage (FIVR), power limit (TPL/RAPL/MMIO), throttling, and telemetry control — built in Rust with a native GTK4 + Libadwaita desktop GUI.**
+**Lower Intel CPU temperatures, undervolt safely, and manage power limits on Linux with a native desktop app.**
 
-*No external wrapper scripts, no root GUI. Powered by a **Polkit-gated systemd daemon**, **crash-safe boot guard**, **15s confirm watchdog**, and a **deterministic TS-Bench stability engine**.*
-
-**FIVR Undervolting • TPL & MMIO Clamp • BD PROCHOT & TjMax • Hybrid P/E-Core HWP • Live Limit Reasons • TS-Bench • 100% Rust**
-
----
+Built in Rust with GTK4 & Libadwaita. No root GUI, no wrapper scripts — changes go through a safe background service with a 15-second auto-revert timer and crash recovery.
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue?style=flat&logo=gnu&logoColor=white" alt="License: GPL-3.0-or-later" /></a>
   <img src="https://img.shields.io/badge/Rust-100%25-dea584?style=flat&logo=rust&logoColor=white" alt="100% Rust" />
   <img src="https://img.shields.io/badge/GUI-GTK4%20%2B%20Libadwaita-4a86cf?style=flat&logo=gtk&logoColor=white" alt="GTK4 + Libadwaita" />
   <img src="https://img.shields.io/badge/Platform-Linux%20x86__64-fcc624?style=flat&logo=linux&logoColor=black" alt="Linux x86_64" />
-  <img src="https://img.shields.io/badge/Privilege-D--Bus%20%2B%20Polkit-2ea44f?style=flat" alt="D-Bus + Polkit" />
   <img src="https://img.shields.io/badge/NixOS-Module%20Included-5277c3?style=flat&logo=nixos&logoColor=white" alt="NixOS Module Included" />
 </p>
 
@@ -22,13 +17,13 @@
 </p>
 
 <details>
-<summary>More Screenshots (FIVR, Power Limits, Throttling &amp; HWP, TS-Bench, Profiles &amp; Safety)</summary>
+<summary>More Screenshots (Voltage, Power Limits, Throttling, Benchmark, Profiles)</summary>
 
-| Voltage (FIVR) | Power (TPL &amp; MMIO) |
+| Voltage (FIVR) | Power Limits (TPL) |
 |---|---|
 | ![FIVR Voltage Offsets](docs/assets/fivr.png) | ![Power Limits TPL](docs/assets/tpl.png) |
 
-| Throttling &amp; HWP | TS-Bench Integrity Test |
+| Throttling &amp; Speed Shift | Built-in Benchmark |
 |---|---|
 | ![Throttling and HWP](docs/assets/throttling.png) | ![TS-Bench Benchmark](docs/assets/benchmark.png) |
 
@@ -40,46 +35,28 @@
 
 ---
 
-## Workspace Architecture
+## Features
 
-`linvolt` is organized as a 4-crate Cargo workspace under [`crates/`](crates/):
+- **Undervolting:** Lower voltage offsets across Core, GPU, Cache, Uncore, and Analog I/O with live readback verification and automatic BIOS lock detection.
+- **Power Limits (PL1 / PL2):** Cap sustained and short-burst wattage, toggle power clamping, optionally sync OEM limits, and keep limits from being silently reset.
+- **Temperature & Speed Control:** Toggle BD PROCHOT, adjust your temperature target below TjMax, turn Turbo Boost on or off, and tune Speed Shift & P/E-core frequency limits.
+- **Live Monitoring:** Real-time charts for package power, package temperature, per-core temperatures, core clocks, and throttling reasons with one-click latch clearing.
+- **Built-in Stability Benchmark (TS-Bench):** Run quick, standard, or extended stress tests and watch live power, temperature, and frequency graphs in a dedicated monitor window while tracking your best time.
+- **Automatic Profiles:** Switch automatically between AC and battery profiles, and restore your settings after sleep/resume.
 
-| Crate | Role |
-|---|---|
-| `linvolt-core` | Pure Rust hardware logic, `HardwareBackend` trait, `MockBackend` & `LinuxBackend`, MSR/RAPL/HWP bit-packing, safety guardrails, TOML config schema, telemetry, and TS-Bench engine. |
-| `linvoltd` | Privileged systemd daemon exposing `org.linvolt.Daemon1` (`/org/linvolt/Daemon1`) over system D-Bus, gated by Polkit, with UPower AC/battery switching, `systemd-logind` resume restoration, crash-safe boot guard, and baseline capture. |
-| `linvolt-cli` | CLI client (`status`, `set`, `apply`, `profile`, `safe-mode`, `confirm`, `save`, `revert`, `bench`) supporting D-Bus daemon mode, `--mock`, root-only `--direct`, `--read-only`, `--dry-run`, and `--json`. |
-| `linvolt-gui` | Unprivileged GTK4 + Libadwaita desktop client (`org.linvolt.Linvolt`) communicating with `linvoltd` over D-Bus, with `--mock` mode for hardware-free UI preview. |
+## Built-in Safety
 
----
-
-## Key Features
-
-- **FIVR Voltage Offsets (`MSR 0x150`):** Per-plane undervolting across **Core**, **GPU**, **Cache**, **Uncore**, and **Analog I/O** via the Intel OC Mailbox, with immediate readback verification and BIOS lock detection.
-- **Turbo Power Limits (`MSR 0x606` / `0x610` + `intel-rapl-mmio`):** Configure **PL1** and **PL2** power limits (`5.0–300.0 W`), `tau` time windows, enable/clamp flags, optional MMIO constraint synchronization, and periodic enforcement (`enforce_interval_secs`, default `5s`).
-- **Thermal & Throttling Control:** Toggle **BD PROCHOT** (`MSR 0x1FC` bit 0), configure **PROCHOT offset** (`MSR 0x1A2` bits `29:24`, `0–63 °C` below TjMax), and manage **Turbo Boost** (`intel_pstate/no_turbo` / `MSR 0x1A0`).
-- **Speed Shift (HWP) & Hybrid P/E-Core Bounds:** Automatic detection of hybrid P-core / E-core vs. uniform topologies via `cpufreq/policy*`, EPP (`energy_performance_preference`) selection, and per-domain / global frequency bounds (`min_mhz` / `max_mhz`).
-- **Live Telemetry & Limit Reasons:** Real-time RAPL package power (`energy_uj`), `hwmon` package/core temperatures, active and latched **Limit Reasons** (`MSR 0x64F`, `0x19C`, `0x1B1` — Thermal, PROCHOT, PL1, PL2, EDP/Other, VR Thermal) with one-click latch clearing, and a rolling Cairo telemetry chart in the GUI.
-- **Built-in TS-Bench Integrity Test:** Deterministic multi-threaded dual-pass checksum CPU stability benchmark (`quick`, `standard`, `extended` presets) built into both `linvolt-cli` and `linvolt-gui`.
-- **AC/Battery & Suspend/Resume Automation:** UPower-driven automatic switching between `ac_profile` and `battery_profile`, plus `systemd-logind` `PrepareForSleep` profile re-application on resume from suspend.
-
----
-
-## Hardware Safety Architecture
-
-1. **Strict No-Overvolt Policy:** FIVR offset encoding rejects non-finite values and any offset outside `[-250.0, 0.0]` mV. Positive voltage offsets are never accepted.
-2. **Read-Modify-Write (RMW) Preservation:** Every non-mailbox MSR write (`0x610`, `0x1FC`, `0x1A2`, `0x64F`, `0x1B1`, `0x19C`) reads the current 64-bit register first, modifies only the documented target bitfields, and preserves all unrelated/reserved bits.
-3. **Opt-In Lock Bits:** Hardware lock bits (such as `MSR 0x610` bit 63) are never set automatically (`allow_lock = false` by default; requires explicit opt-in).
-4. **Safe Mode Crash Guard:** Before applying a boot-time profile, `linvoltd` writes and `fsync`s `/var/lib/linvolt/pending_apply`. If a crash or hard reset leaves that marker behind on the next boot, `linvoltd` enters **Safe Mode** with zero hardware writes until cleared (`linvolt-cli safe-mode clear`).
-5. **15-Second Confirm Watchdog:** Transient custom profile applies start a rollback timer (`confirm_timeout_secs`, default `15s`) and automatically revert to the prior state unless confirmed (`linvolt-cli confirm` or the GUI confirmation banner).
-6. **Unprivileged GUI & Polkit Separation:** `linvolt-gui` checks `/proc/self/status` and refuses to run as root (`euid == 0`). Privileged operations stay inside `linvoltd` (hardened via systemd sandboxing) and require Polkit authorization (`org.linvolt.apply` / `org.linvolt.configure`).
-7. **Direct-Mode Daemon Guard:** `linvolt-cli --direct` refuses hardware writes if `linvoltd` is already active on system D-Bus.
+- **No Overvolting:** Positive voltage offsets are blocked (`-250 mV` to `0 mV` only).
+- **15-Second Undo Timer:** Every new change asks you to confirm within 15 seconds — if the system freezes, settings roll back automatically.
+- **Crash-Safe Recovery:** If a boot-time profile ever causes a hard crash, `linvolt` starts in **Safe Mode** and leaves hardware untouched until you clear it.
+- **No Root GUI:** The desktop app runs as your normal user and requests password authorization via Polkit only when applying changes.
+- **Factory Defaults Preserved:** Hardware lock bits stay off unless you explicitly opt in, and switching back to `Default` restores your laptop's original limits and PROCHOT offset.
 
 ---
 
 ## Hardware Compatibility Matrix
 
-The table below reflects **only what has been verified on real hardware**. Each generation lists the architecture family along with the specific CPU model(s) tested so far, because firmware behavior (BIOS OC Lock, Undervolt Protection, EC/MMIO limits) varies by vendor and laptop/motherboard.
+Only hardware tested on real machines is marked `Supported`. Firmware behavior (BIOS undervolt locks, OEM power caps) varies by laptop and motherboard.
 
 | CPU Family | Verified Model(s) | FIVR Undervolt | PL1/PL2 &amp; MMIO | HWP &amp; Thermal | Suspend / Resume | Overall |
 |---|---|---|---|---|---|---|
@@ -90,19 +67,13 @@ The table below reflects **only what has been verified on real hardware**. Each 
 | **13th / 14th Gen (Raptor Lake H/HX/K)** | `i5-13450HX` | `Supported` | `Supported` | `Supported` | `Untested` | `Supported` |
 | **Core Ultra (Meteor Lake / Arrow Lake)** | — | `Blocked by Firmware` | `Untested` | `Untested` | `Untested` | `Untested` |
 
-**Status Legend:**
-- **`Supported`**: Verified working with live readback / hardware enforcement on at least one real machine.
-- **`Partially Supported`**: Core tuning or telemetry works, with specific caveats (e.g., EC drift or partial domain lock).
-- **`Blocked by Firmware`**: Firmware/BIOS (e.g., Undervolt Protection, Plundervolt mitigation, Core Ultra lock) prevents `MSR 0x150` undervolting; TPL, HWP, thermal controls, and telemetry still work where exposed.
-- **`Untested`**: Not yet verified on physical hardware in that generation.
+- **`Supported`**: Verified working on real hardware.
+- **`Partially Supported`**: Works with known firmware/OEM caveats.
+- **`Blocked by Firmware`**: BIOS locks undervolting; power limits, speed controls, and monitoring still work where exposed.
+- **`Untested`**: Not yet verified on physical hardware.
+- *4th–7th Gen (Haswell–Kaby Lake) share the same interface, but are not actively tracked above.*
 
-**Important Firmware &amp; Hardware Checks:**
-- **BIOS OC Lock &amp; Undervolt Protection:** Many laptops ship with `Undervolt Protection` or `OC Lock` enabled in UEFI/BIOS, which causes `MSR 0x150` writes to fail readback or be ignored.
-- **MSR vs. MMIO Conflicts:** OEM embedded controllers frequently lower `intel-rapl-mmio` independently of `MSR 0x610`; `linvoltd` tracks both and reconciles drift automatically when `sync_mmio = true`.
-- **Suspend / Resume Persistence:** Intel CPU registers reset across `S3` / `s2idle` sleep; `linvoltd` listens to `systemd-logind`'s `PrepareForSleep` signal to reapply the active profile on wake.
-- *Older CPUs:* 4th–7th Gen (Haswell through Kaby Lake) share the same MSR interface, but are not actively tracked in the matrix above.
-
-Have an Intel system to test? Start with safe read-only diagnostics (`sudo linvolt-cli --direct --read-only status` or **Export Diagnostics JSON** in the GUI) and submit a [Hardware Compatibility Report](https://github.com/Valranir/linvolt/issues/new?template=hardware-report.yml).
+Have another Intel machine? Submit a [Hardware Compatibility Report](https://github.com/Valranir/linvolt/issues/new?template=hardware-report.yml).
 
 ---
 
@@ -311,13 +282,33 @@ linvolt-cli profile list
 linvolt-cli profile set Performance
 ```
 
-*(Global flags `--json` produces machine-readable output. Advanced diagnostics flags `--direct --read-only` and `--direct --dry-run` inspect or preview exact MSR hex diffs as root without running `linvoltd`.)*
+*(Add `--json` to any command for machine-readable output.)*
 
 ---
 
-## Diagnostics & Safe Verification
+<details>
+<summary>Technical Architecture &amp; Developer Diagnostics</summary>
 
-For dry-run MSR hex inspection without `linvoltd` (or developer testing):
+### Workspace Architecture
+
+`linvolt` is organized as a 4-crate Cargo workspace under [`crates/`](crates/):
+
+| Crate | Role |
+|---|---|
+| `linvolt-core` | Pure Rust hardware logic, `HardwareBackend` trait, `MockBackend` & `LinuxBackend`, MSR/RAPL/HWP bit-packing, safety guardrails, TOML config schema, telemetry, and TS-Bench engine. |
+| `linvoltd` | Privileged systemd daemon exposing `org.linvolt.Daemon1` (`/org/linvolt/Daemon1`) over system D-Bus, gated by Polkit, with UPower AC/battery switching, `systemd-logind` resume restoration, crash-safe boot guard, and baseline capture. |
+| `linvolt-cli` | CLI client supporting D-Bus daemon mode, `--mock`, root-only `--direct`, `--read-only`, `--dry-run`, and `--json`. |
+| `linvolt-gui` | Unprivileged GTK4 + Libadwaita desktop client (`org.linvolt.Linvolt`) communicating with `linvoltd` over D-Bus, with `--mock` mode for hardware-free UI preview. |
+
+### Registers &amp; Safety Details
+
+- **FIVR Voltage Offsets:** `MSR 0x150` (Intel OC Mailbox) with readback verification and strict `[-250.0, 0.0]` mV clamping.
+- **Power Limits &amp; Sync:** `MSR 0x606` / `0x610` + `intel-rapl-mmio` sysfs with Read-Modify-Write preservation, opt-in lock bit 63 (`allow_lock = false` by default), and periodic drift enforcement (`enforce_interval_secs`, default `5s`).
+- **Thermal &amp; Limit Reasons:** `MSR 0x1FC` (BD PROCHOT), `MSR 0x1A2` (PROCHOT offset), `intel_pstate/no_turbo` (`MSR 0x1A0`), and `MSR 0x64F` / `0x19C` / `0x1B1`.
+- **Crash-Safe Recovery:** Boot-time profile applies write and `fsync` `/var/lib/linvolt/pending_apply`; a stale marker on next boot forces Safe Mode with zero hardware writes until cleared (`linvolt-cli safe-mode clear`).
+- **Direct-Mode Guard:** `linvolt-cli --direct` refuses hardware writes if `linvoltd` is already active on system D-Bus.
+
+### Safe Diagnostics &amp; Dry-Run Verification
 
 ```bash
 # Inspect real hardware safely without modifying any MSRs or sysfs
@@ -330,6 +321,8 @@ sudo linvolt-cli --direct --dry-run apply --profile Balanced
 # Unprivileged developer preview without hardware access
 linvolt-gui --mock
 ```
+
+</details>
 
 ---
 
