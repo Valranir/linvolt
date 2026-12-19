@@ -1,6 +1,6 @@
 //! TS-Bench deterministic CPU benchmark view with live progress and peak telemetry tracking.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +12,14 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use linvolt_core::bench::{run_benchmark, BenchConfig, BenchPreset, BenchResult};
+use linvolt_core::fivr::VoltagePlane;
 use linvolt_core::telemetry::TelemetrySnapshot;
+
+use crate::chart::{
+    draw_clock_chart_themed, draw_single_metric_chart_themed, ChartBuffer, SingleMetricChartConfig,
+};
+use crate::client::GuiSnapshot;
+use crate::views::dashboard::{format_clock_ghz_summary, format_power_metric, format_temp_metric};
 
 const WORKLOAD_LABELS: [&str; 3] = [
     "Quick (2.5B · ~5s)",
@@ -169,6 +176,475 @@ fn preset_from_index(idx: u32) -> BenchPreset {
     }
 }
 
+fn preset_label(preset: BenchPreset) -> &'static str {
+    match preset {
+        BenchPreset::Quick => WORKLOAD_LABELS[0],
+        BenchPreset::Standard => WORKLOAD_LABELS[1],
+        BenchPreset::Extended => WORKLOAD_LABELS[2],
+        BenchPreset::Custom(_) => "Custom",
+    }
+}
+
+/// Formats the header subtitle for the detached TS-Bench Live Monitor window.
+pub fn format_monitor_subtitle(
+    threads: usize,
+    preset: BenchPreset,
+    snap: Option<&GuiSnapshot>,
+) -> String {
+    let base = format!("{threads}T · {}", preset_label(preset));
+    let Some(s) = snap else {
+        return base;
+    };
+
+    let core_mv = s
+        .fivr
+        .as_ref()
+        .and_then(|planes| planes.iter().find(|p| p.plane == VoltagePlane::Core))
+        .map(|p| p.offset_mv)
+        .filter(|mv| mv.is_finite());
+
+    let volt_text = match core_mv {
+        Some(mv) if mv.abs() >= 0.05 => format!("{mv:+.1} mV"),
+        Some(_) => "0 mV".to_string(),
+        None => return format!("{base} · {}", s.active_profile),
+    };
+
+    format!("{base} · {} ({volt_text})", s.active_profile)
+}
+
+#[derive(Clone)]
+struct BenchmarkMonitorWindow {
+    window: adw::Window,
+    title_widget: adw::WindowTitle,
+    action_btn: gtk4::Button,
+    status_label: gtk4::Label,
+    errors_badge: gtk4::Label,
+    progress_bar: gtk4::ProgressBar,
+    elapsed_label: gtk4::Label,
+    best_elapsed_label: gtk4::Label,
+    peak_power_label: gtk4::Label,
+    peak_temp_label: gtk4::Label,
+    power_chart_badge: gtk4::Label,
+    temp_chart_badge: gtk4::Label,
+    clock_chart_badge: gtk4::Label,
+    throttling_label: gtk4::Label,
+    delta_label: gtk4::Label,
+    checksum_label: gtk4::Label,
+    power_chart_area: gtk4::DrawingArea,
+    temp_chart_area: gtk4::DrawingArea,
+    clock_chart_area: gtk4::DrawingArea,
+    chart_buffer: Rc<RefCell<ChartBuffer>>,
+    pl1_ref_w: Rc<Cell<Option<f64>>>,
+    tjmax_ref_c: Rc<Cell<Option<f64>>>,
+}
+
+impl BenchmarkMonitorWindow {
+    fn new(parent_window: Option<&gtk4::Window>) -> Self {
+        let chart_buffer = Rc::new(RefCell::new(ChartBuffer::new()));
+        let pl1_ref_w = Rc::new(Cell::new(None));
+        let tjmax_ref_c = Rc::new(Cell::new(None));
+
+        let title_widget = adw::WindowTitle::builder()
+            .title("TS-Bench Live Monitor")
+            .subtitle("Waiting for benchmark run")
+            .build();
+
+        let action_btn = gtk4::Button::builder()
+            .label("Stop")
+            .valign(gtk4::Align::Center)
+            .css_classes(["destructive-action"])
+            .build();
+
+        let header = adw::HeaderBar::builder()
+            .title_widget(&title_widget)
+            .build();
+        header.pack_end(&action_btn);
+
+        let container = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(14)
+            .margin_top(18)
+            .margin_bottom(18)
+            .margin_start(20)
+            .margin_end(20)
+            .build();
+
+        // 1. Progress & Key Stats card
+        let top_card = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .css_classes(["card"])
+            .build();
+        let top_inner = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(12)
+            .margin_top(16)
+            .margin_bottom(16)
+            .margin_start(16)
+            .margin_end(16)
+            .build();
+
+        let top_header = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(12)
+            .build();
+        let status_label = gtk4::Label::builder()
+            .label("Running TS-Bench...")
+            .xalign(0.0)
+            .hexpand(true)
+            .css_classes(["heading"])
+            .build();
+        let (init_err_text, init_err_cls) = format_errors_badge(0);
+        let errors_badge = gtk4::Label::builder()
+            .label(&init_err_text)
+            .valign(gtk4::Align::Center)
+            .css_classes([init_err_cls])
+            .build();
+        top_header.append(&status_label);
+        top_header.append(&errors_badge);
+
+        let progress_bar = gtk4::ProgressBar::builder()
+            .fraction(0.0)
+            .show_text(true)
+            .text("0%")
+            .build();
+
+        let stats_strip = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .homogeneous(false)
+            .hexpand(true)
+            .build();
+        let (elapsed_box, elapsed_label) = build_stat_cell("Elapsed", "0.00 s", &["title-2"]);
+        let (best_box, best_elapsed_label) =
+            build_stat_cell("Best Time", "-- s", &["title-2", "metric-healthy"]);
+        let (peak_p_box, peak_power_label) =
+            build_stat_cell("Peak Power", "-- W", &["title-2", "metric-power"]);
+        let (peak_t_box, peak_temp_label) =
+            build_stat_cell("Peak Temp", "-- °C", &["title-2", "metric-temp"]);
+
+        let stats_sg = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+        stats_sg.add_widget(&elapsed_box);
+        stats_sg.add_widget(&best_box);
+        stats_sg.add_widget(&peak_p_box);
+        stats_sg.add_widget(&peak_t_box);
+
+        stats_strip.append(&elapsed_box);
+        stats_strip.append(&build_vertical_divider());
+        stats_strip.append(&best_box);
+        stats_strip.append(&build_vertical_divider());
+        stats_strip.append(&peak_p_box);
+        stats_strip.append(&build_vertical_divider());
+        stats_strip.append(&peak_t_box);
+
+        top_inner.append(&top_header);
+        top_inner.append(&progress_bar);
+        top_inner.append(&stats_strip);
+        top_card.append(&top_inner);
+        container.append(&top_card);
+
+        // 2. Primary Live Charts Row (Package Power & Package Temperature)
+        let primary_row = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .homogeneous(true)
+            .spacing(14)
+            .hexpand(true)
+            .build();
+
+        let (power_card, power_chart_badge, power_chart_area) =
+            build_monitor_chart_card("Package Power", "-- W", 175);
+        {
+            let buf_ref = Rc::clone(&chart_buffer);
+            let pl1_ref = Rc::clone(&pl1_ref_w);
+            power_chart_area.set_draw_func(move |_, cr, width, height| {
+                let is_dark = adw::StyleManager::default().is_dark();
+                let rgb = if is_dark {
+                    (98.0 / 255.0, 160.0 / 255.0, 234.0 / 255.0)
+                } else {
+                    (28.0 / 255.0, 113.0 / 255.0, 216.0 / 255.0)
+                };
+                let buf = buf_ref.borrow();
+                draw_single_metric_chart_themed(
+                    cr,
+                    width,
+                    height,
+                    &buf,
+                    buf.power_bounds(),
+                    |s| s.power_w,
+                    &SingleMetricChartConfig {
+                        rgb,
+                        unit: "W",
+                        precision: 0,
+                        reference_line: pl1_ref.get().map(|w| (w, "PL1")),
+                    },
+                    is_dark,
+                );
+            });
+        }
+
+        let (temp_card, temp_chart_badge, temp_chart_area) =
+            build_monitor_chart_card("Package Temperature", "-- °C", 175);
+        {
+            let buf_ref = Rc::clone(&chart_buffer);
+            let tj_ref = Rc::clone(&tjmax_ref_c);
+            temp_chart_area.set_draw_func(move |_, cr, width, height| {
+                let is_dark = adw::StyleManager::default().is_dark();
+                let rgb = if is_dark {
+                    (1.0, 163.0 / 255.0, 72.0 / 255.0)
+                } else {
+                    (230.0 / 255.0, 97.0 / 255.0, 0.0)
+                };
+                let buf = buf_ref.borrow();
+                draw_single_metric_chart_themed(
+                    cr,
+                    width,
+                    height,
+                    &buf,
+                    buf.temp_bounds(),
+                    |s| s.temp_c,
+                    &SingleMetricChartConfig {
+                        rgb,
+                        unit: "°C",
+                        precision: 0,
+                        reference_line: tj_ref.get().map(|c| (c, "Limit")),
+                    },
+                    is_dark,
+                );
+            });
+        }
+
+        primary_row.append(&power_card);
+        primary_row.append(&temp_card);
+        container.append(&primary_row);
+
+        // 3. Core Frequency Chart
+        let (clock_card, clock_chart_badge, clock_chart_area) =
+            build_monitor_chart_card("Core Frequency", "-- GHz", 155);
+        {
+            let buf_ref = Rc::clone(&chart_buffer);
+            clock_chart_area.set_draw_func(move |_, cr, width, height| {
+                let is_dark = adw::StyleManager::default().is_dark();
+                let buf = buf_ref.borrow();
+                draw_clock_chart_themed(cr, width, height, &buf, is_dark);
+            });
+        }
+        container.append(&clock_card);
+
+        // 4. Compact Run Summary strip card
+        let summary_card = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .css_classes(["card"])
+            .build();
+        let summary_strip = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .homogeneous(false)
+            .hexpand(true)
+            .margin_top(14)
+            .margin_bottom(14)
+            .margin_start(16)
+            .margin_end(16)
+            .build();
+        let (limits_box, throttling_label) =
+            build_stat_cell("Throttling Observed", "None", &["metric-healthy"]);
+        let (delta_box, delta_label) = build_stat_cell("Previous Run Delta", "--", &[]);
+        let (checksum_box, checksum_label) = build_stat_cell("Checksum", "--", &["dim-label"]);
+
+        let summary_sg = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+        summary_sg.add_widget(&limits_box);
+        summary_sg.add_widget(&delta_box);
+        summary_sg.add_widget(&checksum_box);
+
+        summary_strip.append(&limits_box);
+        summary_strip.append(&build_vertical_divider());
+        summary_strip.append(&delta_box);
+        summary_strip.append(&build_vertical_divider());
+        summary_strip.append(&checksum_box);
+        summary_card.append(&summary_strip);
+        container.append(&summary_card);
+
+        let scrolled = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vexpand(true)
+            .hexpand(true)
+            .child(&container)
+            .build();
+
+        let toolbar = adw::ToolbarView::builder().content(&scrolled).build();
+        toolbar.add_top_bar(&header);
+
+        let window = adw::Window::builder()
+            .title("TS-Bench Live Monitor")
+            .default_width(820)
+            .default_height(620)
+            .modal(false)
+            .content(&toolbar)
+            .build();
+        if let Some(parent) = parent_window {
+            window.set_transient_for(Some(parent));
+        }
+
+        Self {
+            window,
+            title_widget,
+            action_btn,
+            status_label,
+            errors_badge,
+            progress_bar,
+            elapsed_label,
+            best_elapsed_label,
+            peak_power_label,
+            peak_temp_label,
+            power_chart_badge,
+            temp_chart_badge,
+            clock_chart_badge,
+            throttling_label,
+            delta_label,
+            checksum_label,
+            power_chart_area,
+            temp_chart_area,
+            clock_chart_area,
+            chart_buffer,
+            pl1_ref_w,
+            tjmax_ref_c,
+        }
+    }
+
+    fn reset_for_run(&self, subtitle: &str, best_text: &str, initial_snap: Option<&GuiSnapshot>) {
+        self.title_widget.set_subtitle(subtitle);
+        self.status_label.set_text("Running TS-Bench...");
+        self.progress_bar.set_fraction(0.0);
+        self.progress_bar.set_text(Some("0%"));
+        self.elapsed_label.set_text("0.00 s");
+        self.best_elapsed_label.set_text(best_text);
+        self.delta_label.set_text("--");
+        self.delta_label.set_tooltip_text(None);
+        self.checksum_label.set_text("--");
+        self.checksum_label.set_tooltip_text(None);
+        set_errors_badge(&self.errors_badge, 0);
+        self.set_action_running();
+        self.chart_buffer.borrow_mut().clear();
+
+        if let Some(snap) = initial_snap {
+            self.push_snapshot(snap);
+        } else {
+            self.power_chart_badge.set_text("-- W");
+            self.temp_chart_badge.set_text("-- °C");
+            self.clock_chart_badge.set_text("-- GHz");
+            self.pl1_ref_w.set(None);
+            self.tjmax_ref_c.set(None);
+            self.queue_redraw_charts();
+        }
+    }
+
+    fn set_action_running(&self) {
+        self.action_btn.set_label("Stop");
+        self.action_btn.remove_css_class("suggested-action");
+        self.action_btn.add_css_class("destructive-action");
+        self.action_btn.set_sensitive(true);
+    }
+
+    fn set_action_idle(&self) {
+        self.action_btn.set_label("Run Again");
+        self.action_btn.remove_css_class("destructive-action");
+        self.action_btn.add_css_class("suggested-action");
+        self.action_btn.set_sensitive(true);
+    }
+
+    fn push_snapshot(&self, snap: &GuiSnapshot) {
+        let pl1_w = snap.tpl.as_ref().map(|t| t.pl1.watts);
+        let tjmax_eff = snap
+            .thermal
+            .as_ref()
+            .map(|t| f64::from(t.tjmax_c.saturating_sub(t.prochot_offset_c)))
+            .unwrap_or(100.0)
+            .max(40.0);
+        self.pl1_ref_w.set(pl1_w);
+        self.tjmax_ref_c.set(Some(tjmax_eff));
+
+        let (avg_clock_text, _sub, avg_ghz, peak_ghz) =
+            format_clock_ghz_summary(&snap.telemetry.core_freqs_mhz);
+        self.power_chart_badge
+            .set_text(&format_power_metric(snap.telemetry.package_power_w));
+        self.temp_chart_badge
+            .set_text(&format_temp_metric(snap.telemetry.package_temp_c));
+        self.clock_chart_badge.set_text(&avg_clock_text);
+
+        if snap.telemetry.package_power_w.is_some()
+            || snap.telemetry.package_temp_c.is_some()
+            || avg_ghz.is_finite()
+        {
+            let power = snap.telemetry.package_power_w.unwrap_or(f64::NAN);
+            let temp = snap.telemetry.package_temp_c.unwrap_or(f64::NAN);
+            self.chart_buffer
+                .borrow_mut()
+                .push_full(power, temp, avg_ghz, peak_ghz);
+            self.queue_redraw_charts();
+        }
+    }
+
+    fn queue_redraw_charts(&self) {
+        self.power_chart_area.queue_draw();
+        self.temp_chart_area.queue_draw();
+        self.clock_chart_area.queue_draw();
+    }
+
+    fn update_peaks(&self, power_text: &str, temp_text: &str, limits_text: &str, css_class: &str) {
+        self.peak_power_label.set_text(power_text);
+        self.peak_temp_label.set_text(temp_text);
+        for cls in ["metric-healthy", "metric-warning", "metric-danger"] {
+            self.throttling_label.remove_css_class(cls);
+        }
+        self.throttling_label.set_text(limits_text);
+        self.throttling_label.set_tooltip_text(Some(limits_text));
+        self.throttling_label.add_css_class(css_class);
+    }
+}
+
+fn build_monitor_chart_card(
+    title: &str,
+    initial_badge: &str,
+    height: i32,
+) -> (gtk4::Box, gtk4::Label, gtk4::DrawingArea) {
+    let card = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .hexpand(true)
+        .css_classes(["card"])
+        .build();
+    let inner = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(8)
+        .margin_top(14)
+        .margin_bottom(12)
+        .margin_start(16)
+        .margin_end(16)
+        .build();
+    let header = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    let title_lbl = gtk4::Label::builder()
+        .label(title)
+        .xalign(0.0)
+        .hexpand(true)
+        .css_classes(["heading"])
+        .build();
+    let badge_lbl = gtk4::Label::builder()
+        .label(initial_badge)
+        .css_classes(["telemetry-value", "dim-label"])
+        .build();
+    header.append(&title_lbl);
+    header.append(&badge_lbl);
+
+    let area = gtk4::DrawingArea::builder()
+        .content_height(height)
+        .hexpand(true)
+        .vexpand(false)
+        .build();
+
+    inner.append(&header);
+    inner.append(&area);
+    card.append(&inner);
+    (card, badge_lbl, area)
+}
+
 /// Interactive TS-Bench benchmark view with live worker progress and peak telemetry summary.
 #[derive(Clone)]
 pub struct BenchmarkView {
@@ -176,10 +652,13 @@ pub struct BenchmarkView {
     tracker: Rc<RefCell<BenchRunTracker>>,
     cancel_flag: Rc<RefCell<Option<Arc<AtomicBool>>>>,
     active_run_config: Rc<RefCell<Option<(BenchPreset, usize)>>>,
+    last_snapshot: Rc<RefCell<Option<GuiSnapshot>>>,
+    monitor_window: Rc<RefCell<Option<BenchmarkMonitorWindow>>>,
     threads_row: adw::SpinRow,
     workload_row: adw::ComboRow,
     execution_row: adw::ActionRow,
     start_stop_btn: gtk4::Button,
+    monitor_btn: gtk4::Button,
     progress_bar: gtk4::ProgressBar,
     elapsed_label: gtk4::Label,
     best_elapsed_label: gtk4::Label,
@@ -203,6 +682,8 @@ impl BenchmarkView {
         let tracker = Rc::new(RefCell::new(BenchRunTracker::new()));
         let cancel_flag = Rc::new(RefCell::new(None));
         let active_run_config = Rc::new(RefCell::new(None));
+        let last_snapshot = Rc::new(RefCell::new(None));
+        let monitor_window = Rc::new(RefCell::new(None));
 
         let max_threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -247,11 +728,24 @@ impl BenchmarkView {
             .selected(0)
             .build();
 
+        let monitor_btn = gtk4::Button::builder()
+            .label("Monitor")
+            .valign(gtk4::Align::Center)
+            .tooltip_text("Open live telemetry monitor window")
+            .build();
         let start_stop_btn = gtk4::Button::builder()
             .label("Start Benchmark")
             .valign(gtk4::Align::Center)
             .css_classes(["suggested-action"])
             .build();
+
+        let action_box = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(8)
+            .valign(gtk4::Align::Center)
+            .build();
+        action_box.append(&monitor_btn);
+        action_box.append(&start_stop_btn);
 
         let execution_row = adw::ActionRow::builder()
             .title("Benchmark Execution")
@@ -259,7 +753,7 @@ impl BenchmarkView {
             .title_lines(1)
             .subtitle_lines(1)
             .build();
-        execution_row.add_suffix(&start_stop_btn);
+        execution_row.add_suffix(&action_box);
 
         config_group.add(&threads_row);
         config_group.add(&workload_row);
@@ -404,10 +898,13 @@ impl BenchmarkView {
             tracker,
             cancel_flag,
             active_run_config,
+            last_snapshot,
+            monitor_window,
             threads_row,
             workload_row,
             execution_row,
             start_stop_btn,
+            monitor_btn,
             progress_bar,
             elapsed_label,
             best_elapsed_label,
@@ -426,16 +923,13 @@ impl BenchmarkView {
     fn connect_signals(&self) {
         let view = self.clone();
         self.start_stop_btn.connect_clicked(move |_| {
-            let is_running = view.tracker.borrow().running;
-            if is_running {
-                if let Some(ref cancel) = *view.cancel_flag.borrow() {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-                view.start_stop_btn.set_sensitive(false);
-                view.execution_row.set_subtitle("Stopping benchmark...");
-            } else {
-                view.start_benchmark();
-            }
+            view.toggle_run();
+        });
+
+        let view_mon = self.clone();
+        self.monitor_btn.connect_clicked(move |_| {
+            let mon = view_mon.ensure_monitor_window();
+            mon.window.present();
         });
 
         let view_workload = self.clone();
@@ -447,6 +941,48 @@ impl BenchmarkView {
         self.threads_row.connect_value_notify(move |_| {
             view_threads.refresh_best_label();
         });
+    }
+
+    fn toggle_run(&self) {
+        let is_running = self.tracker.borrow().running;
+        if is_running {
+            if let Some(ref cancel) = *self.cancel_flag.borrow() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            self.start_stop_btn.set_sensitive(false);
+            self.execution_row.set_subtitle("Stopping benchmark...");
+            if let Some(ref mon) = *self.monitor_window.borrow() {
+                mon.action_btn.set_sensitive(false);
+                mon.status_label.set_text("Stopping benchmark...");
+            }
+        } else {
+            self.start_benchmark();
+        }
+    }
+
+    fn ensure_monitor_window(&self) -> BenchmarkMonitorWindow {
+        if let Some(existing) = self.monitor_window.borrow().clone() {
+            return existing;
+        }
+        let parent = self
+            .root
+            .root()
+            .and_then(|r| r.downcast::<gtk4::Window>().ok());
+        let mon = BenchmarkMonitorWindow::new(parent.as_ref());
+
+        let view_action = self.clone();
+        mon.action_btn.connect_clicked(move |_| {
+            view_action.toggle_run();
+        });
+
+        let mon_slot = Rc::clone(&self.monitor_window);
+        mon.window.connect_close_request(move |_| {
+            *mon_slot.borrow_mut() = None;
+            glib::Propagation::Proceed
+        });
+
+        *self.monitor_window.borrow_mut() = Some(mon.clone());
+        mon
     }
 
     fn start_benchmark(&self) {
@@ -473,6 +1009,17 @@ impl BenchmarkView {
         self.elapsed_label.set_text("0.00 s");
         self.checksum_label.set_text("--");
         set_errors_badge(&self.errors_badge, 0);
+
+        let best_text = match self.tracker.borrow().best_elapsed_for(preset, threads) {
+            Some(best) if best.is_finite() => format!("{best:.2} s"),
+            _ => "-- s".to_string(),
+        };
+        let snap_opt = self.last_snapshot.borrow().clone();
+        let subtitle = format_monitor_subtitle(threads, preset, snap_opt.as_ref());
+        let mon = self.ensure_monitor_window();
+        mon.reset_for_run(&subtitle, &best_text, snap_opt.as_ref());
+        mon.window.present();
+
         self.refresh_peak_labels();
 
         let (tx, rx) = mpsc::channel::<BenchMsg>();
@@ -500,9 +1047,13 @@ impl BenchmarkView {
                 match rx.try_recv() {
                     Ok(BenchMsg::Progress(p)) => {
                         let frac = f64::from(p).clamp(0.0, 1.0);
+                        let pct_text = format!("{:.0}%", frac * 100.0);
                         view.progress_bar.set_fraction(frac);
-                        view.progress_bar
-                            .set_text(Some(&format!("{:.0}%", frac * 100.0)));
+                        view.progress_bar.set_text(Some(&pct_text));
+                        if let Some(ref mon) = *view.monitor_window.borrow() {
+                            mon.progress_bar.set_fraction(frac);
+                            mon.progress_bar.set_text(Some(&pct_text));
+                        }
                     }
                     Ok(BenchMsg::Finished(res)) => {
                         finished = Some(res);
@@ -526,8 +1077,11 @@ impl BenchmarkView {
             }
 
             if view.tracker.borrow().running {
-                view.elapsed_label
-                    .set_text(&format!("{:.2} s", started_at.elapsed().as_secs_f64()));
+                let elapsed_text = format!("{:.2} s", started_at.elapsed().as_secs_f64());
+                view.elapsed_label.set_text(&elapsed_text);
+                if let Some(ref mon) = *view.monitor_window.borrow() {
+                    mon.elapsed_label.set_text(&elapsed_text);
+                }
             }
             glib::ControlFlow::Continue
         });
@@ -570,6 +1124,27 @@ impl BenchmarkView {
             "Completed with computational integrity errors!"
         };
         self.execution_row.set_subtitle(status_subtitle);
+        if let Some(ref mon) = *self.monitor_window.borrow() {
+            if !res.cancelled {
+                mon.progress_bar.set_fraction(1.0);
+                mon.progress_bar.set_text(Some("100%"));
+            }
+            mon.elapsed_label
+                .set_text(&format!("{:.2} s", res.elapsed_secs));
+            mon.delta_label.set_text(&delta_text);
+            mon.delta_label.set_tooltip_text(Some(&delta_text));
+            mon.checksum_label.set_text(&checksum_text);
+            mon.checksum_label.set_tooltip_text(Some(&checksum_text));
+            set_errors_badge(&mon.errors_badge, res.errors);
+            mon.status_label.set_text(if res.cancelled {
+                "Cancelled"
+            } else if res.errors == 0 {
+                "Completed"
+            } else {
+                "Completed with errors"
+            });
+            mon.set_action_idle();
+        }
         self.restore_idle_controls();
     }
 
@@ -579,6 +1154,10 @@ impl BenchmarkView {
         *self.active_run_config.borrow_mut() = None;
         self.execution_row
             .set_subtitle("Benchmark worker terminated unexpectedly");
+        if let Some(ref mon) = *self.monitor_window.borrow() {
+            mon.status_label.set_text("Worker Stopped");
+            mon.set_action_idle();
+        }
         self.restore_idle_controls();
     }
 
@@ -590,6 +1169,9 @@ impl BenchmarkView {
             _ => "-- s".to_string(),
         };
         self.best_elapsed_label.set_text(&text);
+        if let Some(ref mon) = *self.monitor_window.borrow() {
+            mon.best_elapsed_label.set_text(&text);
+        }
     }
 
     fn restore_idle_controls(&self) {
@@ -605,6 +1187,22 @@ impl BenchmarkView {
     /// Returns the root widget for embedding inside the navigation stack.
     pub fn widget(&self) -> &gtk4::ScrolledWindow {
         &self.root
+    }
+
+    /// Stores the latest snapshot, updates peak tracking, and appends a point to the monitor charts while running.
+    pub fn record_snapshot(&self, snap: &GuiSnapshot) {
+        *self.last_snapshot.borrow_mut() = Some(snap.clone());
+        let is_running = {
+            let mut tracker = self.tracker.borrow_mut();
+            tracker.record_sample(&snap.telemetry);
+            tracker.running
+        };
+        if is_running {
+            if let Some(ref mon) = *self.monitor_window.borrow() {
+                mon.push_snapshot(snap);
+            }
+            self.refresh_peak_labels();
+        }
     }
 
     /// Records a 1s telemetry sample into the run tracker and updates peak cards while running.
@@ -636,21 +1234,27 @@ impl BenchmarkView {
         for cls in ["metric-healthy", "metric-warning", "metric-danger"] {
             self.throttling_label.remove_css_class(cls);
         }
-        if tracker.observed_limits.is_empty() {
-            self.throttling_label.set_text("None");
-            self.throttling_label.add_css_class("metric-healthy");
+        let (limits_text, limits_cls) = if tracker.observed_limits.is_empty() {
+            ("None".to_string(), "metric-healthy")
         } else {
-            self.throttling_label
-                .set_text(&tracker.observed_limits.join(", "));
             let has_thermal = tracker
                 .observed_limits
                 .iter()
                 .any(|&s| s == "THERMAL" || s == "PROCHOT" || s == "VR THERMAL");
-            self.throttling_label.add_css_class(if has_thermal {
-                "metric-danger"
-            } else {
-                "metric-warning"
-            });
+            (
+                tracker.observed_limits.join(", "),
+                if has_thermal {
+                    "metric-danger"
+                } else {
+                    "metric-warning"
+                },
+            )
+        };
+        self.throttling_label.set_text(&limits_text);
+        self.throttling_label.add_css_class(limits_cls);
+
+        if let Some(ref mon) = *self.monitor_window.borrow() {
+            mon.update_peaks(&power_text, &temp_text, &limits_text, limits_cls);
         }
     }
 }
@@ -898,5 +1502,38 @@ mod tests {
             Some(19.5)
         );
         assert_eq!(tracker.best_elapsed_for(BenchPreset::Quick, 16), Some(4.80));
+    }
+
+    #[test]
+    fn format_monitor_subtitle_reflects_profile_and_voltage() {
+        use crate::client::GuiClient;
+        use linvolt_core::fivr::PlaneReading;
+
+        assert_eq!(
+            format_monitor_subtitle(16, BenchPreset::Standard, None),
+            "16T · Standard (10B · ~20s)"
+        );
+
+        let mut snap = crate::client::MockGuiClient::new()
+            .fetch_snapshot()
+            .expect("mock snapshot");
+        snap.active_profile = "Balanced".to_string();
+        snap.fivr = Some(vec![PlaneReading {
+            plane: VoltagePlane::Core,
+            offset_mv: -50.0,
+        }]);
+        assert_eq!(
+            format_monitor_subtitle(12, BenchPreset::Quick, Some(&snap)),
+            "12T · Quick (2.5B · ~5s) · Balanced (-50.0 mV)"
+        );
+
+        snap.fivr = Some(vec![PlaneReading {
+            plane: VoltagePlane::Core,
+            offset_mv: 0.0,
+        }]);
+        assert_eq!(
+            format_monitor_subtitle(8, BenchPreset::Extended, Some(&snap)),
+            "8T · Extended (30B · ~60s) · Balanced (0 mV)"
+        );
     }
 }

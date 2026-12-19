@@ -226,7 +226,7 @@ impl WindowController {
         self.fivr_view.update(snap);
         self.tpl_view.update(snap);
         self.throttling_view.update(snap);
-        self.benchmark_view.record_telemetry(&snap.telemetry);
+        self.benchmark_view.record_snapshot(snap);
         self.profiles_view.update(snap);
         self.sync_profile_dropdown(snap);
         self.sync_action_sensitivity();

@@ -57,6 +57,11 @@ impl ChartBuffer {
         &self.samples
     }
 
+    /// Removes all buffered samples.
+    pub fn clear(&mut self) {
+        self.samples.clear();
+    }
+
     /// Computes padded `(min_w, max_w)` bounds for package power.
     pub fn power_bounds(&self) -> (f64, f64) {
         compute_bounds(
@@ -952,5 +957,17 @@ mod tests {
             );
             draw_clock_chart_themed(&cr, 520, 180, &buf, is_dark);
         }
+    }
+
+    #[test]
+    fn clear_empties_samples_and_resets_bounds_to_defaults() {
+        let mut buf = ChartBuffer::new();
+        buf.push_full(45.0, 68.0, 3.2, 4.1);
+        assert_eq!(buf.samples().len(), 1);
+        buf.clear();
+        assert!(buf.samples().is_empty());
+        assert_eq!(buf.power_bounds(), (0.0, 100.0));
+        assert_eq!(buf.temp_bounds(), (20.0, 100.0));
+        assert_eq!(buf.clock_bounds(), (0.5, 5.0));
     }
 }
