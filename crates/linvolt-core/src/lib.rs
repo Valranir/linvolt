@@ -8,6 +8,7 @@ pub mod fivr;
 pub mod hwp;
 pub mod telemetry;
 pub mod thermal;
+pub mod throttlestop;
 pub mod tpl;
 
 pub use config::{apply_resolved_profile, ApplyReport};

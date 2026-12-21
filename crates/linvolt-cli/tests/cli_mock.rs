@@ -455,3 +455,55 @@ fn dbus_mode_rejects_read_only_and_dry_run_before_connecting() {
         }
     }
 }
+
+#[test]
+fn import_throttlestop_preview_and_mock_dry_run_apply() {
+    let path =
+        std::env::temp_dir().join(format!("linvolt_cli_ts_import_{}.ini", std::process::id()));
+    let ini = "[ThrottleStop]\n\
+        ProfileName0=Gaming\n\
+        Profile=0\n\
+        UnlockVoltage00=1\n\
+        FIVRVoltage00=0xF9A00000\n\
+        POWERLIMITEAX=0x00ED8190\n\
+        BDPROCHOT=1\n\
+        PROCHOTOffset=5\n\
+        EPP0=0\n";
+    std::fs::write(&path, ini).expect("write temp ThrottleStop.ini");
+    let path_str = path.to_string_lossy().into_owned();
+
+    // 1. Safe preview without --apply (no daemon or --mock needed)
+    let preview = run_cli(&["--json", "import-throttlestop", &path_str]);
+    assert!(
+        preview.status.success(),
+        "preview failed: {}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let pjson: Value = serde_json::from_slice(&preview.stdout).expect("valid preview JSON");
+    assert_eq!(pjson["active_profile_name"], "Gaming");
+    assert!(
+        pjson["profiles"]["Gaming"]["fivr"]["Core"]
+            .as_f64()
+            .unwrap()
+            < -49.0
+    );
+
+    // 2. Apply via --mock --dry-run
+    let applied = run_cli(&[
+        "--mock",
+        "--dry-run",
+        "--json",
+        "import-throttlestop",
+        &path_str,
+        "--apply",
+    ]);
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        applied.status.success(),
+        "mock dry-run apply failed: {}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    let ajson: Value = serde_json::from_slice(&applied.stdout).expect("valid apply JSON");
+    assert_eq!(ajson["profile"], "Gaming");
+    assert!(!ajson["report"]["msr_plans"].as_array().unwrap().is_empty());
+}

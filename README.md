@@ -42,7 +42,7 @@ Built in Rust with GTK4 & Libadwaita. No root GUI, no wrapper scripts — change
 - **Temperature & Speed Control:** Toggle BD PROCHOT, adjust your temperature target below TjMax, turn Turbo Boost on or off, and tune Speed Shift & P/E-core frequency limits.
 - **Live Monitoring:** Real-time charts for package power, package temperature, per-core temperatures, core clocks, and throttling reasons with one-click latch clearing.
 - **Built-in Stability Benchmark (TS-Bench):** Run quick, standard, or extended stress tests and watch live power, temperature, and frequency graphs in a dedicated monitor window while tracking your best time.
-- **Automatic Profiles:** Switch automatically between AC and battery profiles, and restore your settings after sleep/resume.
+- **Automatic Profiles:** Switch automatically between AC and battery profiles, restore your settings after sleep/resume, or import existing settings directly from a Windows `ThrottleStop.ini` file.
 
 ## Built-in Safety
 
@@ -257,6 +257,7 @@ By default, `linvolt-cli` communicates with the `linvoltd` system daemon over D-
 | `linvolt-cli revert` | Roll back unsaved transient settings to the last saved profile |
 | `linvolt-cli safe-mode status \| clear` | Inspect or exit crash-guard Safe Mode without touching hardware |
 | `linvolt-cli bench [--threads N] [--preset quick\|standard\|extended]` | Run the deterministic fixed-workload CPU stability test (TS Bench) |
+| `linvolt-cli import-throttlestop <PATH> [--profile NAME] [--apply]` | Preview or apply settings imported safely from a Windows `ThrottleStop.ini` file |
 
 ### Common CLI Examples
 

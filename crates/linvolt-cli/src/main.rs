@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -18,6 +18,9 @@ use linvolt_core::fivr::{read_plane, PlaneReading, VoltagePlane};
 use linvolt_core::hwp::{read_hwp, HwpConfig, HwpState};
 use linvolt_core::telemetry::{PowerMeter, TelemetrySnapshot};
 use linvolt_core::thermal::{read_thermal, ThermalConfig, ThermalState};
+use linvolt_core::throttlestop::{
+    parse_throttlestop_ini_file, select_imported_profile, ThrottleStopImportReport,
+};
 use linvolt_core::tpl::{
     read_tpl, PowerLimit, TplConfig, TplState, MAX_POWER_WATTS, MIN_POWER_WATTS,
 };
@@ -171,6 +174,24 @@ enum Commands {
         /// Benchmark duration preset.
         #[arg(long, value_enum, default_value_t = CliBenchPreset::Standard)]
         preset: CliBenchPreset,
+    },
+
+    /// Import voltage, power limit, thermal, and EPP settings from a Windows ThrottleStop.ini file.
+    ImportThrottlestop {
+        /// Path to ThrottleStop.ini.
+        path: PathBuf,
+
+        /// Specific ThrottleStop profile name to apply (defaults to active profile in INI).
+        #[arg(long)]
+        profile: Option<String>,
+
+        /// Apply the selected imported profile immediately (default is safe preview only).
+        #[arg(long)]
+        apply: bool,
+
+        /// Skip the daemon 15s rollback watchdog when applying via linvoltd.
+        #[arg(long)]
+        no_confirm: bool,
     },
 }
 
@@ -1047,7 +1068,9 @@ fn mutating_dbus_command_name(cmd: &Commands) -> Option<&'static str> {
         Commands::Confirm => Some("confirm"),
         Commands::Save => Some("save"),
         Commands::Revert => Some("revert"),
-        Commands::Status
+        Commands::ImportThrottlestop { apply: true, .. } => Some("import-throttlestop"),
+        Commands::ImportThrottlestop { apply: false, .. }
+        | Commands::Status
         | Commands::Profile {
             action: ProfileAction::List,
         }
@@ -1140,6 +1163,12 @@ fn run_dbus_command(cli: &Cli, client: &dyn DaemonClient) -> Result<(), Box<dyn 
             client.revert()?;
             print_action_ok("revert", "Reverted to previous profile.", cli.json)
         }
+        Commands::ImportThrottlestop {
+            path,
+            profile,
+            no_confirm,
+            ..
+        } => run_dbus_import_throttlestop(client, path, profile.as_deref(), *no_confirm, cli.json),
         Commands::Bench { .. } => unreachable!("bench is dispatched before D-Bus routing"),
     }
 }
@@ -1246,9 +1275,142 @@ fn run_bench(
     Ok(())
 }
 
+fn print_throttlestop_preview_human(report: &ThrottleStopImportReport) {
+    println!(
+        "ThrottleStop.ini import preview (active profile: '{}'):",
+        report.active_profile_name
+    );
+    for (name, profile) in &report.profiles {
+        let marker = if name == &report.active_profile_name {
+            " [active]"
+        } else {
+            ""
+        };
+        println!("\nProfile '{name}'{marker}:");
+        println!(
+            "  FIVR: Core={:+.1} mV, GPU={:+.1} mV, Cache={:+.1} mV, Uncore={:+.1} mV, AnalogIO={:+.1} mV",
+            profile.fivr.get(&VoltagePlane::Core).copied().unwrap_or(0.0),
+            profile.fivr.get(&VoltagePlane::Gpu).copied().unwrap_or(0.0),
+            profile.fivr.get(&VoltagePlane::Cache).copied().unwrap_or(0.0),
+            profile.fivr.get(&VoltagePlane::Uncore).copied().unwrap_or(0.0),
+            profile.fivr.get(&VoltagePlane::AnalogIo).copied().unwrap_or(0.0),
+        );
+        if let Some(ref tpl) = profile.tpl {
+            if let Some(ref pl1) = tpl.pl1 {
+                println!(
+                    "  PL1 : {:.1} W (tau {:.3} s, enabled={}, clamped={})",
+                    pl1.watts, pl1.tau_secs, pl1.enabled, pl1.clamped
+                );
+            }
+            if let Some(ref pl2) = tpl.pl2 {
+                println!(
+                    "  PL2 : {:.1} W (tau {:.5} s, enabled={}, clamped={})",
+                    pl2.watts, pl2.tau_secs, pl2.enabled, pl2.clamped
+                );
+            }
+        }
+        if let Some(ref th) = profile.thermal {
+            println!(
+                "  Thermal: BD PROCHOT={:?}, PROCHOT offset={:?} C, Disable Turbo={:?}",
+                th.bd_prochot_enabled, th.prochot_offset_c, th.turbo_disabled
+            );
+        }
+        if let Some(ref hwp) = profile.hwp {
+            if let Some(ref epp) = hwp.epp {
+                println!("  HWP EPP: {epp}");
+            }
+        }
+    }
+    if !report.warnings.is_empty() {
+        println!("\nSafety Notes:");
+        for w in &report.warnings {
+            println!("  - {w}");
+        }
+    }
+}
+
+fn run_import_throttlestop_preview(path: &Path, json: bool) -> Result<(), Box<dyn Error>> {
+    let report = parse_throttlestop_ini_file(path)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_throttlestop_preview_human(&report);
+        println!("\nPreview only (no hardware writes). Pass --apply to apply the active profile.");
+    }
+    Ok(())
+}
+
+fn run_import_throttlestop_local(
+    backend: &dyn HardwareBackend,
+    path: &Path,
+    profile_name: Option<&str>,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
+    let report = parse_throttlestop_ini_file(path)?;
+    let (selected_name, profile) = select_imported_profile(&report, profile_name)?;
+    let baseline = HardwareBaseline::capture(backend)?;
+    let resolved = profile.resolve_with_baseline(&baseline);
+    let apply_report = apply_resolved_profile(backend, &resolved, false)?;
+
+    if json {
+        let payload = serde_json::json!({
+            "profile": selected_name,
+            "warnings": report.warnings,
+            "report": apply_report,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        for w in &report.warnings {
+            eprintln!("note: {w}");
+        }
+        print_apply_human(backend.access_mode(), selected_name, &apply_report);
+    }
+    Ok(())
+}
+
+fn run_dbus_import_throttlestop(
+    client: &dyn DaemonClient,
+    path: &Path,
+    profile_name: Option<&str>,
+    no_confirm: bool,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
+    let report = parse_throttlestop_ini_file(path)?;
+    let (selected_name, profile) = select_imported_profile(&report, profile_name)?;
+    let profile_json = serde_json::to_string(profile)?;
+    let raw_report = client.apply_profile_json(&profile_json, false, !no_confirm)?;
+    let apply_report: ApplyReport = serde_json::from_str(&raw_report)?;
+
+    if json {
+        let payload = serde_json::json!({
+            "profile": selected_name,
+            "warnings": report.warnings,
+            "report": apply_report,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        for w in &report.warnings {
+            eprintln!("note: {w}");
+        }
+        print_apply_human(AccessMode::ReadWrite, selected_name, &apply_report);
+        if !no_confirm {
+            println!(
+                "\nWatchdog active: run `linvolt-cli confirm` within 15s to keep these settings."
+            );
+        }
+    }
+    Ok(())
+}
+
 fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
     if let Commands::Bench { threads, preset } = &cli.command {
         return run_bench(*threads, *preset, cli.json);
+    }
+    if let Commands::ImportThrottlestop {
+        path, apply: false, ..
+    } = &cli.command
+    {
+        return run_import_throttlestop_preview(path, cli.json);
     }
 
     if let Some(backend) = build_backend(cli) {
@@ -1274,6 +1436,10 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
                     run_apply(&*backend, name, None, *allow_lock, cli.json)
                 }
             },
+            Commands::ImportThrottlestop { path, profile, .. } => {
+                enforce_direct_write_guard_if_needed(cli)?;
+                run_import_throttlestop_local(&*backend, path, profile.as_deref(), cli.json)
+            }
             Commands::SafeMode { .. } => require_daemon_mode(cli, "safe-mode"),
             Commands::Confirm => require_daemon_mode(cli, "confirm"),
             Commands::Save => require_daemon_mode(cli, "save"),

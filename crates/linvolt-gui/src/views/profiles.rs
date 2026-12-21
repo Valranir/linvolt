@@ -4,10 +4,14 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gtk4::gio;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
-use linvolt_core::config::Config;
+use linvolt_core::config::{Config, Profile};
+use linvolt_core::throttlestop::{
+    parse_throttlestop_ini_file, select_imported_profile, ThrottleStopImportReport,
+};
 
 use crate::client::{GuiClient, GuiSnapshot};
 
@@ -135,8 +139,24 @@ fn format_profile_subtitle(
     }
 }
 
+/// Formats a concise toast notification summarizing a `ThrottleStop.ini` import.
+pub fn format_throttlestop_import_toast(
+    profile_name: &str,
+    report: &ThrottleStopImportReport,
+) -> String {
+    if report.warnings.is_empty() {
+        format!("Imported ThrottleStop profile '{profile_name}' into draft — review & click Apply")
+    } else {
+        format!(
+            "Imported '{profile_name}' into draft ({} safety adjustment(s)) — review & click Apply",
+            report.warnings.len()
+        )
+    }
+}
+
 type ProfilesRenderKey = (Vec<String>, String, String, String, bool, bool);
 type NotifyCallback = Rc<dyn Fn(&str, bool, bool)>;
+type ImportProfileCallback = Rc<dyn Fn(Profile, &str)>;
 
 /// Interactive Profiles management, AC/Battery auto-switching, Safe Mode recovery, and Diagnostics view.
 #[derive(Clone)]
@@ -144,6 +164,7 @@ pub struct ProfilesView {
     root: gtk4::ScrolledWindow,
     client: Arc<dyn GuiClient>,
     on_notify: NotifyCallback,
+    on_import_profile: ImportProfileCallback,
     last_snapshot: Rc<RefCell<Option<GuiSnapshot>>>,
     updating: Rc<Cell<bool>>,
     profiles_group: adw::PreferencesGroup,
@@ -161,13 +182,19 @@ pub struct ProfilesView {
     safe_mode_row: adw::ActionRow,
     safe_mode_badge: gtk4::Label,
     exit_safe_mode_btn: gtk4::Button,
+    import_ts_btn: gtk4::Button,
     export_diag_btn: gtk4::Button,
 }
 
 impl ProfilesView {
-    /// Builds the Profiles & Safety view bound to `client` and a window notification callback.
-    pub fn new(client: Arc<dyn GuiClient>, on_notify: impl Fn(&str, bool, bool) + 'static) -> Self {
+    /// Builds the Profiles & Safety view bound to `client`, notification callback, and profile import callback.
+    pub fn new(
+        client: Arc<dyn GuiClient>,
+        on_notify: impl Fn(&str, bool, bool) + 'static,
+        on_import_profile: impl Fn(Profile, &str) + 'static,
+    ) -> Self {
         let on_notify: NotifyCallback = Rc::new(on_notify);
+        let on_import_profile: ImportProfileCallback = Rc::new(on_import_profile);
         let last_snapshot = Rc::new(RefCell::new(None));
         let updating = Rc::new(Cell::new(false));
 
@@ -299,6 +326,26 @@ impl ProfilesView {
             .build();
         safe_mode_row.add_suffix(&safe_mode_controls);
 
+        let import_content = adw::ButtonContent::builder()
+            .icon_name("document-open-symbolic")
+            .label("Import INI...")
+            .build();
+        let import_ts_btn = gtk4::Button::builder()
+            .child(&import_content)
+            .valign(gtk4::Align::Center)
+            .tooltip_text(
+                "Import voltage, power limit, thermal, and EPP settings from ThrottleStop.ini",
+            )
+            .build();
+        let import_ts_row = adw::ActionRow::builder()
+            .title("Import ThrottleStop.ini")
+            .subtitle("Load Windows ThrottleStop settings into the current draft for review")
+            .title_lines(1)
+            .subtitle_lines(1)
+            .activatable_widget(&import_ts_btn)
+            .build();
+        import_ts_row.add_suffix(&import_ts_btn);
+
         let export_content = adw::ButtonContent::builder()
             .icon_name("edit-copy-symbolic")
             .label("Export JSON")
@@ -318,6 +365,7 @@ impl ProfilesView {
         export_diag_row.add_suffix(&export_diag_btn);
 
         safety_group.add(&safe_mode_row);
+        safety_group.add(&import_ts_row);
         safety_group.add(&export_diag_row);
         container.append(&safety_group);
 
@@ -338,6 +386,7 @@ impl ProfilesView {
             root,
             client,
             on_notify,
+            on_import_profile,
             last_snapshot,
             updating,
             profiles_group,
@@ -355,6 +404,7 @@ impl ProfilesView {
             safe_mode_row,
             safe_mode_badge,
             exit_safe_mode_btn,
+            import_ts_btn,
             export_diag_btn,
         };
         view.connect_signals();
@@ -791,6 +841,55 @@ impl ProfilesView {
                 });
         }
 
+        // Import ThrottleStop.ini button
+        {
+            let root = self.root.clone();
+            let on_notify = Rc::clone(&self.on_notify);
+            let on_import_profile = Rc::clone(&self.on_import_profile);
+            self.import_ts_btn.connect_clicked(move |_| {
+                let ini_filter = gtk4::FileFilter::new();
+                ini_filter.set_name(Some("ThrottleStop INI (*.ini)"));
+                ini_filter.add_pattern("*.ini");
+                ini_filter.add_pattern("*.INI");
+
+                let all_filter = gtk4::FileFilter::new();
+                all_filter.set_name(Some("All Files"));
+                all_filter.add_pattern("*");
+
+                let filters = gio::ListStore::new::<gtk4::FileFilter>();
+                filters.append(&ini_filter);
+                filters.append(&all_filter);
+
+                let dialog = gtk4::FileDialog::builder()
+                    .title("Import ThrottleStop.ini")
+                    .filters(&filters)
+                    .default_filter(&ini_filter)
+                    .build();
+                let parent = root.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
+                let on_notify_cb = Rc::clone(&on_notify);
+                let on_import_cb = Rc::clone(&on_import_profile);
+                dialog.open(parent.as_ref(), gio::Cancellable::NONE, move |res| {
+                    let Ok(file) = res else {
+                        return;
+                    };
+                    let Some(path) = file.path() else {
+                        on_notify_cb("Selected file has no local filesystem path", false, false);
+                        return;
+                    };
+                    match parse_throttlestop_ini_file(&path) {
+                        Ok(report) => match select_imported_profile(&report, None) {
+                            Ok((name, profile)) => {
+                                let msg = format_throttlestop_import_toast(name, &report);
+                                on_import_cb(profile.clone(), &msg);
+                            }
+                            Err(err) => on_notify_cb(&err.to_string(), false, false),
+                        },
+                        Err(err) => on_notify_cb(&format!("Import failed: {err}"), false, false),
+                    }
+                });
+            });
+        }
+
         // Export Diagnostics JSON button
         {
             let client = Arc::clone(&self.client);
@@ -890,5 +989,20 @@ mod tests {
         assert_eq!(parsed["active_profile"], "Balanced");
         assert_eq!(parsed["is_mock"], true);
         assert!(json.contains('\n'));
+    }
+
+    #[test]
+    fn format_throttlestop_import_toast_handles_clean_and_clamped_imports() {
+        let mut report = linvolt_core::throttlestop::parse_throttlestop_ini(
+            "[ThrottleStop]\nProfileName0=Gaming\nFIVRVoltage00=0xF9A00000\n",
+        )
+        .unwrap();
+        let clean = format_throttlestop_import_toast("Gaming", &report);
+        assert!(clean.contains("Gaming"));
+        assert!(!clean.contains("safety adjustment"));
+
+        report.warnings.push("clamped positive offset".to_string());
+        let with_warn = format_throttlestop_import_toast("Gaming", &report);
+        assert!(with_warn.contains("1 safety adjustment"));
     }
 }

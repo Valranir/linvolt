@@ -178,6 +178,20 @@ impl WindowController {
         self.toast_overlay.add_toast(adw::Toast::new(message));
     }
 
+    fn load_imported_profile(&self, profile: Profile, toast_message: &str) {
+        *self.draft_profile.borrow_mut() = profile;
+        let snap_opt = self.last_snapshot.borrow().clone();
+        let draft_ref = self.draft_profile.borrow();
+        self.fivr_view.sync_from_draft(&draft_ref);
+        if let Some(ref snap) = snap_opt {
+            self.tpl_view.sync_from_draft(&draft_ref, snap.tpl.as_ref());
+            self.throttling_view.sync_from_draft(&draft_ref, snap);
+        }
+        drop(draft_ref);
+        self.sync_action_sensitivity();
+        self.show_toast(toast_message);
+    }
+
     fn has_unapplied_edits(&self) -> bool {
         has_unapplied_edits(&self.draft_profile.borrow(), &self.applied_profile.borrow())
     }
@@ -569,6 +583,7 @@ pub fn build_main_window(
     let benchmark_view = BenchmarkView::new();
     let profiles_view = {
         let slot = Rc::clone(&controller_slot);
+        let import_slot = Rc::clone(&controller_slot);
         ProfilesView::new(
             Arc::clone(&client),
             move |message, should_refresh, reset_draft| {
@@ -579,6 +594,11 @@ pub fn build_main_window(
                     if should_refresh {
                         ctrl.refresh(false, reset_draft, true);
                     }
+                }
+            },
+            move |profile, message| {
+                if let Some(ctrl) = import_slot.borrow().as_ref() {
+                    ctrl.load_imported_profile(profile, message);
                 }
             },
         )
