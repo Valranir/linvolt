@@ -51,6 +51,23 @@ impl<B: HardwareBackend + 'static, A: Authorizer + 'static> DaemonService<B, A> 
         ctrl.status_json().map_err(map_op_err)
     }
 
+    async fn get_config_json(&self) -> zbus::fdo::Result<String> {
+        let ctrl = self.controller.lock().await;
+        ctrl.config_json().map_err(map_op_err)
+    }
+
+    async fn update_config_json(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        config_json: &str,
+    ) -> zbus::fdo::Result<()> {
+        self.authorize_sender(&hdr, ACTION_CONFIGURE).await?;
+        let new_config: linvolt_core::config::Config = serde_json::from_str(config_json)
+            .map_err(|e| zbus::fdo::Error::Failed(format!("invalid config JSON: {e}")))?;
+        let mut ctrl = self.controller.lock().await;
+        ctrl.update_config(new_config).map_err(map_op_err)
+    }
+
     async fn list_profiles(&self) -> zbus::fdo::Result<Vec<String>> {
         let ctrl = self.controller.lock().await;
         Ok(ctrl.config().profiles.keys().cloned().collect())
@@ -397,5 +414,37 @@ mod tests {
             .set_profile(msg.header(), "Performance", false)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn config_json_get_and_polkit_gated_update_work() {
+        let dir = TempDirGuard::new("dbus-config-update");
+        let paths = DaemonPaths::in_temp_dir(dir.path());
+        let mock = Arc::new(MockBackend::new_i5_13450hx(AccessMode::ReadWrite));
+        let ctrl = Arc::new(Mutex::new(
+            DaemonController::bootstrap(mock, paths, false).unwrap(),
+        ));
+
+        let denied = DaemonService::new(Arc::clone(&ctrl), Arc::new(MockAuthorizer::deny_all()));
+        let cfg_raw = denied.get_config_json().await.unwrap();
+        let mut cfg: linvolt_core::config::Config = serde_json::from_str(&cfg_raw).unwrap();
+        cfg.profiles
+            .insert("Studio".to_string(), cfg.profiles["Balanced"].clone());
+        let updated_json = serde_json::to_string(&cfg).unwrap();
+
+        let m_upd = fake_call_message("UpdateConfigJson");
+        assert!(denied
+            .update_config_json(m_upd.header(), &updated_json)
+            .await
+            .is_err());
+
+        let allowed = DaemonService::new(ctrl, Arc::new(MockAuthorizer::allow_all()));
+        allowed
+            .update_config_json(m_upd.header(), &updated_json)
+            .await
+            .unwrap();
+        let after_raw = allowed.get_config_json().await.unwrap();
+        let after: linvolt_core::config::Config = serde_json::from_str(&after_raw).unwrap();
+        assert!(after.profiles.contains_key("Studio"));
     }
 }

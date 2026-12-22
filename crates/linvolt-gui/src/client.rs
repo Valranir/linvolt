@@ -498,6 +498,8 @@ impl GuiClient for MockGuiClient {
 )]
 trait Daemon1 {
     fn get_status_json(&self) -> zbus::Result<String>;
+    fn get_config_json(&self) -> zbus::Result<String>;
+    fn update_config_json(&self, config_json: &str) -> zbus::Result<()>;
     fn list_profiles(&self) -> zbus::Result<Vec<String>>;
     fn set_profile(&self, name: &str, allow_lock: bool) -> zbus::Result<String>;
     fn apply_profile_json(
@@ -719,7 +721,23 @@ impl GuiClient for DbusGuiClient {
             .map_err(|e| wrap_dbus_err("ListProfiles", e))?;
         profiles.sort();
 
-        let config = hydrate_active_profile_from_status(&status, &profiles);
+        let config = match self
+            .proxy
+            .get_config_json()
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Config>(&raw).ok())
+        {
+            Some(mut cfg) => {
+                if status.dirty {
+                    let hydrated = hydrate_active_profile_from_status(&status, &profiles);
+                    if let Some(active) = hydrated.profiles.get(&status.active_profile).cloned() {
+                        cfg.profiles.insert(status.active_profile.clone(), active);
+                    }
+                }
+                cfg
+            }
+            None => hydrate_active_profile_from_status(&status, &profiles),
+        };
 
         let fivr_note = if status.hardware.notes.is_empty() {
             None
@@ -823,14 +841,16 @@ impl GuiClient for DbusGuiClient {
     }
 
     fn supports_config_edit(&self) -> bool {
-        false
+        true
     }
 
-    fn update_config(&self, _cfg: Config) -> Result<(), String> {
-        Err(
-            "daemon configuration editing over D-Bus is not supported; edit /etc/linvolt/config.toml"
-                .to_string(),
-        )
+    fn update_config(&self, cfg: Config) -> Result<(), String> {
+        cfg.validate().map_err(|e| e.to_string())?;
+        let config_json = serde_json::to_string(&cfg)
+            .map_err(|e| format!("failed to serialize Config JSON: {e}"))?;
+        self.proxy
+            .update_config_json(&config_json)
+            .map_err(|e| wrap_dbus_err("UpdateConfigJson", e))
     }
 
     fn is_mock(&self) -> bool {

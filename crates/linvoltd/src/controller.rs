@@ -472,6 +472,44 @@ impl<B: HardwareBackend> DaemonController<B> {
         Ok(())
     }
 
+    /// Serializes the active daemon [`Config`] to JSON for GUI/CLI clients.
+    pub fn config_json(&self) -> Result<String, LinvoltError> {
+        serde_json::to_string(&self.config)
+            .map_err(|e| LinvoltError::Parse(format!("failed to serialize daemon config: {e}")))
+    }
+
+    /// Validates and persists a full daemon [`Config`] update (profile creation/deletion, AC/Battery auto-switch, intervals).
+    pub fn update_config(&mut self, new_config: Config) -> Result<(), LinvoltError> {
+        if self.backend.access_mode() == AccessMode::ReadOnly {
+            return Err(LinvoltError::ReadOnlyMode);
+        }
+        new_config.validate()?;
+        if !new_config.profiles.contains_key("Default") {
+            return Err(LinvoltError::InvalidConfig(
+                "cannot remove built-in 'Default' profile".to_string(),
+            ));
+        }
+        if !new_config.profiles.contains_key(&self.active_profile) {
+            return Err(LinvoltError::InvalidConfig(format!(
+                "cannot remove active profile '{}'; switch profiles first",
+                self.active_profile
+            )));
+        }
+
+        if self.backend.access_mode() == AccessMode::ReadWrite {
+            save_config_atomic(&self.paths, &new_config)?;
+        }
+
+        if !self.dirty {
+            if let Some(updated_active) = new_config.profiles.get(&self.active_profile).cloned() {
+                self.current_resolved = updated_active.resolve_with_baseline(&self.baseline);
+                self.current_profile = updated_active;
+            }
+        }
+        self.config = new_config;
+        Ok(())
+    }
+
     /// Reads live hardware telemetry and serializes [`DaemonStatus`] as JSON.
     pub fn status_json(&mut self) -> Result<String, LinvoltError> {
         let hardware = read_hardware_status(self.backend.as_ref(), &mut self.power_meter)?;
@@ -1284,5 +1322,41 @@ mod tests {
         let ctrl = DaemonController::bootstrap(Arc::clone(&mock), paths, false).unwrap();
         assert!(ctrl.is_safe_mode());
         assert!(!ctrl.is_profile_applied());
+    }
+
+    #[test]
+    fn update_config_persists_new_profiles_and_protects_default_and_active() {
+        let dir = TempDirGuard::new("update-config");
+        let paths = DaemonPaths::in_temp_dir(dir.path());
+        let mock = Arc::new(MockBackend::new_i5_13450hx(AccessMode::ReadWrite));
+        let mut ctrl =
+            DaemonController::bootstrap(Arc::clone(&mock), paths.clone(), false).unwrap();
+
+        let mut cfg: Config = serde_json::from_str(&ctrl.config_json().unwrap()).unwrap();
+        cfg.profiles
+            .insert("Gaming".to_string(), cfg.profiles["Balanced"].clone());
+        cfg.enforce_interval_secs = 10;
+        ctrl.update_config(cfg.clone()).unwrap();
+
+        let reloaded = crate::state::load_or_init_config(&paths).unwrap();
+        assert!(reloaded.profiles.contains_key("Gaming"));
+        assert_eq!(reloaded.enforce_interval_secs, 10);
+
+        // Removing active profile ("Balanced") must fail
+        let mut bad_active = cfg.clone();
+        bad_active.ac_profile = "Gaming".to_string();
+        bad_active.profiles.remove("Balanced");
+        assert!(matches!(
+            ctrl.update_config(bad_active),
+            Err(LinvoltError::InvalidConfig(_))
+        ));
+
+        // Removing Default must fail
+        let mut bad_default = cfg;
+        bad_default.profiles.remove("Default");
+        assert!(matches!(
+            ctrl.update_config(bad_default),
+            Err(LinvoltError::InvalidConfig(_))
+        ));
     }
 }
